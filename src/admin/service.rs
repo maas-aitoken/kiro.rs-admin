@@ -3388,7 +3388,7 @@ impl AdminService {
         let cred_template = KiroCredentials {
             auth_method: Some("social".to_string()),
             priority: req.priority,
-            rpm_limit: 10, // 默认每分钟 10 次（与普通添加一致；用户可在面板调整）
+            rpm_limit: 1000, // 默认每分钟 1000 次（与普通添加一致；用户可在面板调整）
             email: req.email,
             proxy_url: req.proxy_url,
             ..Default::default()
@@ -3882,7 +3882,7 @@ impl AdminService {
             start_url: Some(start_url.to_string()),
             region: Some(req.region.clone()),
             priority: req.priority,
-            rpm_limit: 10, // 默认每分钟 10 次（与普通添加一致；用户可在面板调整）
+            rpm_limit: 1000, // 默认每分钟 1000 次（与普通添加一致；用户可在面板调整）
             email: req.email,
             proxy_url: req.proxy_url,
             ..Default::default()

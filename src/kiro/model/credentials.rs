@@ -84,7 +84,7 @@ pub struct KiroCredentials {
     #[serde(skip_serializing_if = "is_zero")]
     pub priority: u32,
 
-    /// 每分钟请求数上限（RPM 滑动窗口）。默认 10；0 表示不限速。
+    /// 每分钟请求数上限（RPM 滑动窗口）。默认 1000；0 表示不限速。
     /// 始终序列化（不 skip）：默认值 10 ≠ 0，若 skip 掉则用户显式设的 0（不限速）
     /// 会因缺字段被反序列化回默认 10，丢失「不限速」语义。
     #[serde(default = "default_rpm_limit")]
@@ -195,9 +195,9 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
-/// rpm_limit 缺省值：默认每分钟 10 次。
+/// rpm_limit 缺省值：默认每分钟 1000 次。
 fn default_rpm_limit() -> u32 {
-    10
+    1000
 }
 
 /// load_factor 缺省值
@@ -938,10 +938,10 @@ mod tests {
 
     #[test]
     fn test_rpm_limit_serde_roundtrip() {
-        // 1. 缺 rpmLimit 键的旧数据 → 回退到默认 10
+        // 1. 缺 rpmLimit 键的旧数据 → 回退到默认 1000
         let legacy = r#"{ "accessToken": "t", "authMethod": "social" }"#;
         let c = KiroCredentials::from_json(legacy).unwrap();
-        assert_eq!(c.rpm_limit, 10, "缺字段应回退默认 10");
+        assert_eq!(c.rpm_limit, 1000, "缺字段应回退默认 1000");
 
         // 2. 显式 0（不限速）必须原样保留，不被吞回 10
         let zero = r#"{ "accessToken": "t", "rpmLimit": 0 }"#;
@@ -1015,7 +1015,7 @@ mod tests {
         assert!(!json.contains("refreshToken"));
         // priority 为 0 时不序列化
         assert!(!json.contains("priority"));
-        // rpm_limit 始终序列化（即便等于默认 10），保证 0=不限速 不被吞
+        // rpm_limit 始终序列化（即便等于默认 1000），保证 0=不限速 不被吞
         assert!(json.contains("rpmLimit"));
     }
 

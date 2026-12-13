@@ -256,9 +256,9 @@ fn default_auth_method() -> String {
     "social".to_string()
 }
 
-/// RPM 上限缺省值：默认每分钟 10 次。
+/// RPM 上限缺省值：默认每分钟 1000 次。
 fn default_rpm_limit() -> u32 {
-    10
+    1000
 }
 
 /// 负载因子缺省值

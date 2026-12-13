@@ -47,7 +47,7 @@ export function AddCredentialDialog({ open, onOpenChange }: AddCredentialDialogP
   const [endpoint, setEndpoint] = useState('')
   const [groups, setGroups] = useState<string[]>([])
   const [sourceChannel, setSourceChannel] = useState('')
-  const [rpmLimit, setRpmLimit] = useState('10')
+  const [rpmLimit, setRpmLimit] = useState('1000')
   const [loadFactor, setLoadFactor] = useState('10')
 
   const groupOptions = useGroupOptions()
@@ -243,13 +243,13 @@ export function AddCredentialDialog({ open, onOpenChange }: AddCredentialDialogP
                 id="rpmLimit"
                 type="number"
                 min={0}
-                placeholder="10"
+                placeholder="1000"
                 value={rpmLimit}
                 onChange={(e) => setRpmLimit(e.target.value)}
                 disabled={isPending}
               />
               <p className="text-xs text-muted-foreground">
-                滑动窗口每分钟最多请求数。默认 10；填 0 表示不限速。
+                滑动窗口每分钟最多请求数。默认 1000；填 0 表示不限速。
               </p>
             </div>
 

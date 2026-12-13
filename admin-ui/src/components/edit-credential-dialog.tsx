@@ -44,7 +44,7 @@ export function EditCredentialDialog({
   const [proxyPassword, setProxyPassword] = useState('')
   const [groups, setGroups] = useState<string[]>(credential.groups ?? [])
   const [sourceChannel, setSourceChannel] = useState(credential.sourceChannel ?? '')
-  const [rpmLimit, setRpmLimit] = useState(String(credential.rpmLimit ?? 10))
+  const [rpmLimit, setRpmLimit] = useState(String(credential.rpmLimit ?? 1000))
   const [loadFactor, setLoadFactor] = useState(String(credential.loadFactor ?? 10))
   const [manualMode, setManualMode] = useState(false)
 
@@ -65,7 +65,7 @@ export function EditCredentialDialog({
       setProxyPassword('')
       setGroups(credential.groups ?? [])
       setSourceChannel(credential.sourceChannel ?? '')
-      setRpmLimit(String(credential.rpmLimit ?? 10))
+      setRpmLimit(String(credential.rpmLimit ?? 1000))
       setLoadFactor(String(credential.loadFactor ?? 10))
       setManualMode(false)
     }
@@ -115,15 +115,15 @@ export function EditCredentialDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="sm:max-w-md max-h-[85vh] flex flex-col">
         <DialogHeader>
           <DialogTitle>
             编辑凭据 #{credential.id}
           </DialogTitle>
         </DialogHeader>
 
-        <form onSubmit={handleSubmit}>
-          <div className="space-y-4 py-4">
+        <form onSubmit={handleSubmit} className="flex flex-col min-h-0 flex-1">
+          <div className="space-y-4 py-4 overflow-y-auto flex-1 pr-1">
             {/* 邮箱 */}
             <div className="space-y-2">
               <label htmlFor="email" className="text-sm font-medium">
@@ -182,13 +182,13 @@ export function EditCredentialDialog({
                 id="rpmLimit"
                 type="number"
                 min={0}
-                placeholder="10"
+                placeholder="1000"
                 value={rpmLimit}
                 onChange={(e) => setRpmLimit(e.target.value)}
                 disabled={isPending}
               />
               <p className="text-xs text-muted-foreground">
-                滑动窗口每分钟最多请求数。默认 10；填 0 表示不限速。
+                滑动窗口每分钟最多请求数。默认 1000；填 0 表示不限速。
               </p>
             </div>
 

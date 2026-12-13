@@ -33,6 +33,12 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { SubscriptionBadge } from "@/components/subscription-badge";
 import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
+import {
   Dialog,
   DialogContent,
   DialogDescription,
@@ -690,11 +696,28 @@ export function CredentialCard({
         <div className="truncate text-sm font-medium leading-5">
           {displayName}
         </div>
-        {/* 单行：分组 / 来源渠道（备注）排最前优先显示，其余徽章溢出时裁掉 */}
-        <div className="mt-1 flex min-w-0 items-center gap-1 overflow-hidden [&>*]:shrink-0">
-          {metaBadges}
-          {badges}
-        </div>
+        {/* 单行：分组 / 来源渠道（备注）排最前优先显示，其余徽章溢出时裁掉；
+            鼠标悬停时浮层展示完整徽章列表 */}
+        <TooltipProvider delayDuration={200}>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <div className="mt-1 flex min-w-0 cursor-default items-center gap-1 overflow-hidden [&>*]:shrink-0">
+                {metaBadges}
+                {badges}
+              </div>
+            </TooltipTrigger>
+            <TooltipContent
+              side="bottom"
+              align="start"
+              className="max-w-md p-2"
+            >
+              <div className="flex flex-wrap items-center gap-1">
+                {metaBadges}
+                {badges}
+              </div>
+            </TooltipContent>
+          </Tooltip>
+        </TooltipProvider>
       </div>
 
       {/* 关键指标（中大屏） */}
@@ -841,7 +864,7 @@ export function CredentialCard({
           >
             {credential.rpmLimit === 0
               ? "不限"
-              : `${credential.rpmCurrent ?? 0}/${credential.rpmLimit ?? 10}`}
+              : `${credential.rpmCurrent ?? 0}/${credential.rpmLimit ?? 1000}`}
           </div>
         </div>
       </div>
@@ -1105,7 +1128,7 @@ export function CredentialCard({
               <dd className="min-w-0 truncate text-right font-medium tabular-nums">
                 {credential.rpmLimit === 0
                   ? "不限速"
-                  : `${credential.rpmCurrent ?? 0} / ${credential.rpmLimit ?? 10}`}
+                  : `${credential.rpmCurrent ?? 0} / ${credential.rpmLimit ?? 1000}`}
               </dd>
             </div>
             <div className="flex min-w-0 items-center justify-between gap-2">

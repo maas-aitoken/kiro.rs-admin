@@ -408,7 +408,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
           const picked = enabledProxies[Math.floor(Math.random() * enabledProxies.length)]
           cred.proxyUrl = picked.url
         }
-        const rpmLimit = rpmOverride ?? cred.rpmLimit ?? 0
+        const rpmLimit = rpmOverride ?? cred.rpmLimit ?? 1000
         const isApiKeyCred = !!(cred.kiroApiKey?.trim()) || cred.authMethod === 'api_key'
 
         updateResult(i, { status: 'checking' })
@@ -821,7 +821,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
                   className="h-9 w-full rounded-lg border border-input bg-background px-3 text-sm font-mono placeholder:text-muted-foreground/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 disabled:cursor-not-allowed disabled:opacity-50"
                 />
                 <p className="text-xs text-muted-foreground">
-                  填写后会覆盖所有导入账号的 rpmLimit；留空时 JSON 内有值就使用该值，否则默认 0。
+                  填写后会覆盖所有导入账号的 rpmLimit；留空时 JSON 内有值就使用该值，否则默认 1000。
                 </p>
               </div>
             </div>

@@ -30,6 +30,8 @@ function outcomeStyle(outcome: string | null): {
       return { label: "账号风控", variant: "warning" };
     case "auth_failed":
       return { label: "鉴权失败", variant: "destructive" };
+    case "model_restricted":
+      return { label: "模型无权限", variant: "warning" };
     case "account_suspended":
       return { label: "账号封禁", variant: "destructive" };
     case "transient":

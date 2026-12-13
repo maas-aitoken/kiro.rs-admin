@@ -92,6 +92,9 @@ pub struct CredentialStatusItem {
     /// 账号来源渠道（纯备注）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_channel: Option<String>,
+    /// 模型列表是否含 Claude 模型（尚未拉取过模型列表时不返回）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_claude_models: Option<bool>,
     /// 凭据余额（从缓存中读取的最近一次结果，可能为 None）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balance: Option<BalanceResponse>,

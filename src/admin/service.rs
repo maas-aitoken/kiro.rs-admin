@@ -669,6 +669,7 @@ impl AdminService {
                     endpoint: entry.endpoint.unwrap_or_else(|| default_endpoint.clone()),
                     groups: entry.groups,
                     source_channel: entry.source_channel,
+                    has_claude_models: entry.has_claude_models,
                     balance,
                     balance_updated_at,
                 }

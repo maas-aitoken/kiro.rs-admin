@@ -56,6 +56,20 @@ impl MetadataEvent {
             .is_some_and(|reason| reason.eq_ignore_ascii_case("CONTENT_FILTERED"))
     }
 
+    /// 上游以 `CONTENT_FILTERED` 表示「账号无权使用该模型」，而非内容拒答。
+    ///
+    /// 真实的内容拒答带 `category`（如 `CYBER`）；无权限的响应没有 `category`，
+    /// explanation 为 "Your access to this model is restricted. ..."。两条同时满足才算。
+    pub fn is_model_access_restricted(&self) -> bool {
+        self.is_content_filtered()
+            && self.refusal_category().is_none()
+            && self.refusal_explanation().is_some_and(|explanation| {
+                explanation
+                    .to_ascii_lowercase()
+                    .contains("access to this model is restricted")
+            })
+    }
+
     pub fn refusal_explanation(&self) -> Option<&str> {
         self.stop_details
             .refusal
@@ -161,6 +175,28 @@ mod tests {
             }))
         );
         assert_eq!(event.refusal_detail(), "CYBER: blocked");
+    }
+
+    #[test]
+    fn model_access_restricted_requires_no_category_and_matching_explanation() {
+        let restricted = serde_json::from_str::<MetadataEvent>(
+            r#"{"stopDetails":{"refusal":{"explanation":"Your access to this model is restricted. You can continue using other available models."}},"stopReason":"CONTENT_FILTERED"}"#,
+        )
+        .unwrap();
+        assert!(restricted.is_model_access_restricted());
+
+        // 内容拒答带 category，不算无权限
+        let cyber = serde_json::from_str::<MetadataEvent>(
+            r#"{"stopDetails":{"refusal":{"category":"CYBER","explanation":"Your access to this model is restricted."}},"stopReason":"CONTENT_FILTERED"}"#,
+        )
+        .unwrap();
+        assert!(!cyber.is_model_access_restricted());
+
+        let other = serde_json::from_str::<MetadataEvent>(
+            r#"{"stopDetails":{"refusal":{"explanation":"The selected model cannot continue this conversation."}},"stopReason":"CONTENT_FILTERED"}"#,
+        )
+        .unwrap();
+        assert!(!other.is_model_access_restricted());
     }
 
     #[test]

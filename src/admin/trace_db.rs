@@ -239,6 +239,8 @@ pub mod outcome {
     /// 上游封禁账号（suspended），凭据已禁用且不参与自愈
     pub const ACCOUNT_SUSPENDED: &str = "account_suspended";
     pub const AUTH_FAILED: &str = "auth_failed";
+    /// 上游 200 但首帧声明账号无权使用该模型（CONTENT_FILTERED 且无 category）
+    pub const MODEL_RESTRICTED: &str = "model_restricted";
     pub const TRANSIENT: &str = "transient";
     pub const NETWORK_ERROR: &str = "network_error";
     pub const BAD_REQUEST: &str = "bad_request";

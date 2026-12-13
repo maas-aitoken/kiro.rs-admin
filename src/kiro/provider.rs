@@ -22,7 +22,7 @@ use crate::kiro::endpoint::{
     KiroEndpoint, RequestContext, is_model_capacity_limited, is_model_temporarily_unavailable,
 };
 use crate::kiro::error::{
-    UpstreamModelUnavailableError, UpstreamRateLimitError, UpstreamTimeoutError,
+    UpstreamModelAccessRestrictedError, UpstreamModelUnavailableError, UpstreamRateLimitError, UpstreamTimeoutError,
     is_response_timeout,
 };
 use crate::kiro::machine_id;
@@ -184,6 +184,9 @@ fn readable_response_snippet_from_bytes(body: &[u8]) -> Option<String> {
                     exception_type,
                     message,
                 }) => errors.push(format!("{}: {}", exception_type, message)),
+                Ok(Event::Metadata(metadata)) if metadata.is_content_filtered() => {
+                    errors.push(format!("CONTENT_FILTERED: {}", metadata.refusal_detail()))
+                }
                 _ => {}
             }
         }
@@ -198,6 +201,123 @@ fn readable_response_snippet_from_bytes(body: &[u8]) -> Option<String> {
 
     let fallback = String::from_utf8_lossy(body);
     truncate_snippet(&fallback)
+}
+
+/// 响应体里上游以 `CONTENT_FILTERED` 拒答时返回拒答说明。
+///
+/// 上游对无权限的模型（如账号没有 Claude 模型）也是 HTTP 200 + 这种 metadataEvent，
+/// 响应测试据此判失败，避免界面显示「正常」。
+fn content_filtered_detail_from_bytes(body: &[u8]) -> Option<String> {
+    if is_plain_text_body(body) {
+        return None;
+    }
+    let mut decoder = EventStreamDecoder::new();
+    decoder.feed(body).ok()?;
+    decoder
+        .decode_iter()
+        .filter_map(Result::ok)
+        .find_map(|frame| match Event::from_frame(frame) {
+            Ok(Event::Metadata(metadata)) if metadata.is_content_filtered() => {
+                Some(metadata.refusal_detail())
+            }
+            _ => None,
+        })
+}
+
+/// 首帧预读最多等待的时间。无权限的拒答通常在 1 秒内到达；超时后按正常响应透传，
+/// 避免长时间思考的请求因为预读而推迟 message_start。
+const PEEK_TIMEOUT: Duration = Duration::from_secs(5);
+/// 首帧预读最多检查的帧数（跳过 meteringEvent / contextUsageEvent 等非内容帧）
+const PEEK_MAX_FRAMES: usize = 4;
+/// 首帧预读最多缓冲的字节数
+const PEEK_MAX_BYTES: usize = 256 * 1024;
+
+/// 首帧预读结论
+enum PeekOutcome {
+    /// 已看到内容帧、普通拒答、流结束或预读超时：按正常响应处理
+    Pass,
+    /// 还需要更多字节才能判断
+    NeedMore,
+    /// 首个有意义的帧是「账号无权使用该模型」
+    Restricted(String),
+}
+
+/// 检查已缓冲字节里的前几个事件帧。
+fn scan_leading_frames(raw: &[u8]) -> PeekOutcome {
+    if is_plain_text_body(raw) {
+        return PeekOutcome::Pass;
+    }
+    let mut decoder = EventStreamDecoder::new();
+    if decoder.feed(raw).is_err() {
+        return PeekOutcome::Pass;
+    }
+    let mut frames = 0usize;
+    for result in decoder.decode_iter() {
+        let Ok(frame) = result else {
+            return PeekOutcome::Pass;
+        };
+        frames += 1;
+        match Event::from_frame(frame) {
+            Ok(Event::Metadata(metadata)) if metadata.is_model_access_restricted() => {
+                return PeekOutcome::Restricted(
+                    metadata
+                        .refusal_explanation()
+                        .unwrap_or("access to this model is restricted")
+                        .to_string(),
+                );
+            }
+            Ok(Event::Metering(_)) | Ok(Event::ContextUsage(_)) if frames < PEEK_MAX_FRAMES => {}
+            _ => return PeekOutcome::Pass,
+        }
+    }
+    PeekOutcome::NeedMore
+}
+
+/// 预读成功响应的首个事件帧，识别「HTTP 200 但账号无权使用该模型」。
+///
+/// 返回 `Err(explanation)` 表示命中无权限；否则把已读字节和剩余 body 拼回一个
+/// 等价的 `reqwest::Response` 交给调用方，下游解析不受影响。
+async fn peek_model_access(response: reqwest::Response) -> Result<reqwest::Response, String> {
+    use futures::StreamExt;
+
+    let status = response.status();
+    let version = response.version();
+    let headers = response.headers().clone();
+    let mut body = response.bytes_stream().fuse();
+    let mut buffered: Vec<Result<bytes::Bytes, reqwest::Error>> = Vec::new();
+    let mut raw: Vec<u8> = Vec::new();
+    let deadline = tokio::time::Instant::now() + PEEK_TIMEOUT;
+
+    loop {
+        let next = match tokio::time::timeout_at(deadline, body.next()).await {
+            Ok(next) => next,
+            Err(_) => break,
+        };
+        match next {
+            None => break,
+            Some(Err(e)) => {
+                buffered.push(Err(e));
+                break;
+            }
+            Some(Ok(chunk)) => {
+                raw.extend_from_slice(&chunk);
+                buffered.push(Ok(chunk));
+                match scan_leading_frames(&raw) {
+                    PeekOutcome::Restricted(explanation) => return Err(explanation),
+                    PeekOutcome::Pass => break,
+                    PeekOutcome::NeedMore if raw.len() >= PEEK_MAX_BYTES => break,
+                    PeekOutcome::NeedMore => {}
+                }
+            }
+        }
+    }
+
+    let replay = futures::stream::iter(buffered).chain(body);
+    let mut rebuilt = http::Response::new(reqwest::Body::wrap_stream(replay));
+    *rebuilt.status_mut() = status;
+    *rebuilt.version_mut() = version;
+    *rebuilt.headers_mut() = headers;
+    Ok(reqwest::Response::from(rebuilt))
 }
 
 fn should_try_next_proxy(status: reqwest::StatusCode) -> bool {
@@ -792,7 +912,11 @@ impl KiroProvider {
 
         let status = response.status();
         let body = response.bytes().await.unwrap_or_default();
-        let success = status.is_success();
+        let refusal = status
+            .is_success()
+            .then(|| content_filtered_detail_from_bytes(&body))
+            .flatten();
+        let success = status.is_success() && refusal.is_none();
         if success {
             self.token_manager.report_success(ctx.id);
         }
@@ -804,10 +928,10 @@ impl KiroProvider {
             latency_ms: started.elapsed().as_millis() as u64,
             http_status: Some(status.as_u16()),
             response_snippet: readable_response_snippet_from_bytes(&body),
-            error: if success {
-                None
-            } else {
-                Some(format!("HTTP {}", status.as_u16()))
+            error: match refusal {
+                Some(detail) => Some(format!("上游拒答: {}", detail)),
+                None if success => None,
+                None => Some(format!("HTTP {}", status.as_u16())),
             },
         })
     }
@@ -1199,6 +1323,8 @@ impl KiroProvider {
                     // 选号阶段本地 RPM 打满时没有请求发到上游，单独归类
                     let kind = if is_local_rate_limit(&e) {
                         outcome::LOCAL_RATE_LIMITED
+                    } else if e.is::<UpstreamModelAccessRestrictedError>() {
+                        outcome::MODEL_RESTRICTED
                     } else {
                         outcome::UNKNOWN
                     };
@@ -1217,6 +1343,18 @@ impl KiroProvider {
                     }
                     if let Some(rate_limit) = take_rate_limit_error(&mut last_error) {
                         return Err(rate_limit);
+                    }
+                    // 已换过的凭据都无权使用该模型、且没有其它凭据可选：直接返回无权限错误，
+                    // 不让「无可用凭据」覆盖掉真实原因。
+                    if last_error
+                        .as_ref()
+                        .is_some_and(|e| e.is::<UpstreamModelAccessRestrictedError>())
+                    {
+                        return Err(last_error.take().expect("checked above"));
+                    }
+                    // 作用域内凭据都没有该模型的权限（选号阶段判定）：重试不会变好，直接返回。
+                    if e.is::<UpstreamModelAccessRestrictedError>() {
+                        return Err(e);
                     }
                     last_error = Some(e);
                     continue;
@@ -1314,6 +1452,41 @@ impl KiroProvider {
             let model_unavailable_error = status
                 .is_server_error()
                 .then(|| UpstreamModelUnavailableError::from_headers(response.headers()));
+
+            // 成功响应：先预读首帧，排除「HTTP 200 但账号无权使用该模型」
+            let response = if status.is_success() {
+                match peek_model_access(response).await {
+                    Ok(response) => response,
+                    Err(explanation) => {
+                        tracing::warn!(
+                            "凭据 #{} 无权使用模型 {:?}，切换其它凭据（尝试 {}/{}）: {}",
+                            ctx.id,
+                            model,
+                            attempt + 1,
+                            max_retries,
+                            explanation
+                        );
+                        Self::emit_attempt(
+                            sink,
+                            attempt,
+                            ctx.id,
+                            endpoint_name,
+                            Some(status.as_u16()),
+                            outcome::MODEL_RESTRICTED,
+                            Some(&explanation),
+                            attempt_start,
+                        );
+                        // 不计入凭据失败：账号本身正常，只是没有这个模型的权限
+                        self.token_manager
+                            .mark_model_restricted(ctx.id, model.as_deref());
+                        request_throttled_ids.insert(ctx.id);
+                        last_error = Some(UpstreamModelAccessRestrictedError { explanation }.into());
+                        continue;
+                    }
+                }
+            } else {
+                response
+            };
 
             // 成功响应
             if status.is_success() {
@@ -2264,7 +2437,7 @@ mod tests {
         out
     }
 
-    fn event_stream_frame(event_type: &str, payload: &str) -> Vec<u8> {
+    pub(super) fn event_stream_frame(event_type: &str, payload: &str) -> Vec<u8> {
         let mut headers = Vec::new();
         headers.extend(string_header(":event-type", event_type));
         headers.extend(string_header(":content-type", "application/json"));
@@ -2302,6 +2475,25 @@ mod tests {
             readable_response_snippet_from_bytes(&body).as_deref(),
             Some("Hello world")
         );
+    }
+
+    #[test]
+    fn content_filtered_metadata_is_detected_and_readable() {
+        let body = event_stream_frame(
+            "metadataEvent",
+            r#"{"stopDetails":{"refusal":{"explanation":"Your access to this model is restricted."}},"stopReason":"CONTENT_FILTERED"}"#,
+        );
+        assert_eq!(
+            content_filtered_detail_from_bytes(&body).as_deref(),
+            Some("Your access to this model is restricted.")
+        );
+        assert_eq!(
+            readable_response_snippet_from_bytes(&body).as_deref(),
+            Some("CONTENT_FILTERED: Your access to this model is restricted.")
+        );
+
+        let ok = event_stream_frame("assistantResponseEvent", r#"{"content":"hi"}"#);
+        assert_eq!(content_filtered_detail_from_bytes(&ok), None);
     }
 
     #[test]
@@ -2653,7 +2845,7 @@ mod rate_limit_classification_tests {
         }
     }
 
-    type Script = Arc<dyn Fn(u64, usize) -> (u16, String) + Send + Sync>;
+    type Script = Arc<dyn Fn(u64, usize) -> (u16, Vec<u8>) + Send + Sync>;
 
     /// 启动测试服务。`script(凭据 ID, 该凭据第几次请求)` 返回 (状态码, 响应体)。
     /// 返回地址与按顺序记录的凭据 ID。
@@ -2702,11 +2894,13 @@ mod rate_limit_classification_tests {
                             seen.iter().filter(|id| **id == cred).count()
                         };
                         let (status, body) = script(cred, nth);
-                        let response = format!(
-                            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}",
+                        let mut response = format!(
+                            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n",
                             body.len()
-                        );
-                        if socket.write_all(response.as_bytes()).await.is_err() {
+                        )
+                        .into_bytes();
+                        response.extend_from_slice(&body);
+                        if socket.write_all(&response).await.is_err() {
                             return;
                         }
                     }
@@ -2961,6 +3155,87 @@ mod rate_limit_classification_tests {
         let first = snapshot.entries.iter().find(|e| e.id == 1).unwrap();
         assert!(first.disabled);
         assert_eq!(first.disabled_reason.as_deref(), Some("Suspended"));
+    }
+
+    const RESTRICTED_METADATA: &str = r#"{"stopDetails":{"refusal":{"explanation":"Your access to this model is restricted. You can continue using other available models."}},"stopReason":"CONTENT_FILTERED"}"#;
+    const OPUS_BODY: &str = r#"{"conversationState":{"currentMessage":{"userInputMessage":{"modelId":"claude-opus-5.5"}}}}"#;
+
+    fn restricted_stream() -> Vec<u8> {
+        super::tests::event_stream_frame("metadataEvent", RESTRICTED_METADATA)
+    }
+
+    fn hello_stream() -> Vec<u8> {
+        let mut body = super::tests::event_stream_frame("meteringEvent", r#"{"unit":"credit","usage":0.1}"#);
+        body.extend(super::tests::event_stream_frame(
+            "assistantResponseEvent",
+            r#"{"content":"hello"}"#,
+        ));
+        body
+    }
+
+    #[tokio::test]
+    async fn model_restricted_first_frame_switches_credential() {
+        let (addr, seen) = serve(Arc::new(|cred, _| {
+            if cred == 1 { (200, restricted_stream()) } else { (200, hello_stream()) }
+        }))
+        .await;
+        let provider = provider(addr, priority_config(serde_json::json!({})), &[1, 2]);
+
+        let result = provider.call_api_stream(OPUS_BODY, None, None).await.unwrap();
+        assert_eq!(result.credential_id, 2);
+        // 预读过的字节原样回放给下游
+        assert_eq!(result.response.bytes().await.unwrap().to_vec(), hello_stream());
+        assert_eq!(*seen.lock(), vec![1, 2]);
+
+        // 无权限不算凭据失败，但该 (凭据, 模型) 组合不再参与调度
+        let snapshot = provider.token_manager.snapshot();
+        let first = snapshot.entries.iter().find(|e| e.id == 1).unwrap();
+        assert_eq!(first.failure_count, 0);
+        assert!(!first.disabled);
+        assert_eq!(
+            provider
+                .token_manager
+                .cached_model_support(1, Some("claude-opus-5.5")),
+            crate::kiro::token_manager::CachedModelSupport::Unsupported
+        );
+        assert_eq!(
+            provider.call_api_stream(OPUS_BODY, None, None).await.unwrap().credential_id,
+            2
+        );
+        assert_eq!(*seen.lock(), vec![1, 2, 2]);
+    }
+
+    #[tokio::test]
+    async fn model_restricted_on_all_credentials_returns_typed_error() {
+        let (addr, seen) = serve(Arc::new(|_, _| (200, restricted_stream()))).await;
+        let provider = provider(addr, priority_config(serde_json::json!({})), &[1, 2]);
+
+        let error = provider
+            .call_api_stream(OPUS_BODY, None, None)
+            .await
+            .err()
+            .unwrap();
+        let restricted = error
+            .downcast_ref::<UpstreamModelAccessRestrictedError>()
+            .expect("应返回无权限错误");
+        assert!(restricted.explanation.contains("access to this model is restricted"));
+        assert_eq!(*seen.lock(), vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn content_refusal_with_category_is_passed_through() {
+        let body = super::tests::event_stream_frame(
+            "metadataEvent",
+            r#"{"stopDetails":{"refusal":{"category":"CYBER","explanation":"blocked"}},"stopReason":"CONTENT_FILTERED"}"#,
+        );
+        let expected = body.clone();
+        let (addr, seen) = serve(Arc::new(move |_, _| (200, body.clone()))).await;
+        let provider = provider(addr, priority_config(serde_json::json!({})), &[1, 2]);
+
+        let result = provider.call_api_stream(OPUS_BODY, None, None).await.unwrap();
+        assert_eq!(result.credential_id, 1);
+        assert_eq!(result.response.bytes().await.unwrap().to_vec(), expected);
+        assert_eq!(*seen.lock(), vec![1]);
     }
 
     #[tokio::test]

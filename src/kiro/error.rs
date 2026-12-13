@@ -55,6 +55,15 @@ impl UpstreamModelUnavailableError {
     }
 }
 
+/// 上游 HTTP 200，但首个事件是「账号无权使用该模型」的 `CONTENT_FILTERED`。
+///
+/// 已换遍可用凭据仍如此时返回给调用方，映射为 403 `permission_error`。
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("upstream denied access to the requested model: {explanation}")]
+pub struct UpstreamModelAccessRestrictedError {
+    pub explanation: String,
+}
+
 /// 发送失败是否属于「已连上但等不到响应」的超时。
 ///
 /// 连接阶段的超时多半是代理或链路问题，换代理候选或重试仍有意义，不算在内。

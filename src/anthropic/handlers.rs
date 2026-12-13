@@ -384,6 +384,7 @@ fn last_attempt_outcome(tracer: &RequestTracer) -> Option<&'static str> {
         outcome::QUOTA_EXHAUSTED => outcome::QUOTA_EXHAUSTED,
         outcome::ACCOUNT_THROTTLED => outcome::ACCOUNT_THROTTLED,
         outcome::AUTH_FAILED => outcome::AUTH_FAILED,
+        outcome::MODEL_RESTRICTED => outcome::MODEL_RESTRICTED,
         outcome::TRANSIENT => outcome::TRANSIENT,
         outcome::NETWORK_ERROR => outcome::NETWORK_ERROR,
         outcome::BAD_REQUEST => outcome::BAD_REQUEST,
@@ -502,6 +503,20 @@ pub(super) fn map_provider_error(err: Error) -> Response {
             response.headers_mut().insert(header::RETRY_AFTER, value);
         }
         return response;
+    }
+
+    if let Some(restricted) =
+        err.downcast_ref::<crate::kiro::error::UpstreamModelAccessRestrictedError>()
+    {
+        tracing::warn!(error = %err, "可用凭据均无权使用请求的模型（映射为 403）");
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse::new(
+                "permission_error",
+                restricted.explanation.clone(),
+            )),
+        )
+            .into_response();
     }
 
     if err
@@ -2642,6 +2657,22 @@ mod tests {
 
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "1800");
+    }
+
+    #[tokio::test]
+    async fn upstream_model_access_restricted_maps_to_403_permission_error() {
+        let err = crate::kiro::error::UpstreamModelAccessRestrictedError {
+            explanation: "Your access to this model is restricted.".to_string(),
+        };
+        let resp = map_provider_error(err.into());
+
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["type"], "permission_error");
+        assert_eq!(body["error"]["message"], "Your access to this model is restricted.");
     }
 
     #[tokio::test]

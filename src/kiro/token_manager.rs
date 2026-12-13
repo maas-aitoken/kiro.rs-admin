@@ -1093,6 +1093,9 @@ pub struct CredentialEntrySnapshot {
     /// 账号来源渠道（纯备注）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_channel: Option<String>,
+    /// 模型列表是否含 Claude 模型（尚未拉取过模型列表时为 None）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_claude_models: Option<bool>,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -1227,6 +1230,20 @@ struct ModelCacheEntry {
     refreshed_at: Instant,
 }
 
+impl ModelCacheEntry {
+    fn has_claude(&self) -> bool {
+        self.models.iter().any(|m| is_claude_model(m))
+    }
+}
+
+/// 模型 ID 是否属于 Claude 系列（入参应已小写）
+fn is_claude_model(model: &str) -> bool {
+    model.starts_with("claude")
+}
+
+/// 模型列表里没有 Claude 模型的凭据会被自动改到这个分组
+pub const NO_CLAUDE_GROUP: &str = "no_claude";
+
 /// 逐凭据模型列表缓存。
 ///
 /// `known` 是所有缓存条目的模型并集：请求模型不在并集内时（例如 `auto` 或上游列表
@@ -1235,6 +1252,9 @@ struct ModelCacheEntry {
 struct ModelCache {
     entries: HashMap<u64, ModelCacheEntry>,
     known: HashSet<String>,
+    /// 上游实际调用时声明无权限的 (凭据, 模型) → 标记到期时间。
+    /// 独立于模型列表：列表可能仍列出该模型，刷新列表不清除这里的标记。
+    restricted: HashMap<(u64, String), Instant>,
 }
 
 impl ModelCache {
@@ -1257,7 +1277,26 @@ impl ModelCache {
         self.rebuild_known();
     }
 
+    /// 该凭据缓存的模型列表是否含 Claude 模型；无缓存时返回 None
+    fn has_claude(&self, id: u64) -> Option<bool> {
+        self.entries.get(&id).map(ModelCacheEntry::has_claude)
+    }
+
+    fn mark_restricted(&mut self, id: u64, model: &str, ttl: StdDuration) {
+        let now = Instant::now();
+        self.restricted.retain(|_, until| *until > now);
+        self.restricted
+            .insert((id, model.trim().to_ascii_lowercase()), now + ttl);
+    }
+
+    fn is_restricted(&self, id: u64, model: &str) -> bool {
+        self.restricted
+            .get(&(id, model.to_string()))
+            .is_some_and(|until| *until > Instant::now())
+    }
+
     fn remove(&mut self, id: u64) {
+        self.restricted.retain(|(rid, _), _| *rid != id);
         if self.entries.remove(&id).is_some() {
             self.rebuild_known();
         }
@@ -1267,12 +1306,19 @@ impl ModelCache {
         let Some(model) = model else {
             return CachedModelSupport::Unknown;
         };
+        let model = model.trim().to_ascii_lowercase();
+        if self.is_restricted(id, &model) {
+            return CachedModelSupport::Unsupported;
+        }
         let Some(entry) = self.entries.get(&id) else {
             return CachedModelSupport::Unknown;
         };
-        let model = model.trim().to_ascii_lowercase();
         if entry.models.contains(&model) {
             CachedModelSupport::Confirmed
+        } else if is_claude_model(&model) && !entry.has_claude() {
+            // 该凭据的列表里一个 Claude 模型都没有：请求任何 Claude 模型都判不支持，
+            // 不依赖其它凭据的并集（并集里可能也没有这个模型，会落到 Unknown 被放行）。
+            CachedModelSupport::Unsupported
         } else if self.known.contains(&model) {
             CachedModelSupport::Unsupported
         } else {
@@ -2133,7 +2179,53 @@ impl MultiTokenManager {
             // 空列表多半是上游异常，保留旧缓存，不据此把凭据标为全部不支持
             return;
         }
+        let has_claude = models.iter().any(|m| is_claude_model(m));
         self.model_cache.lock().insert(id, models);
+        if !has_claude {
+            self.mark_no_claude(id);
+        }
+    }
+
+    /// 把模型列表里没有 Claude 模型的凭据分组改为 [`NO_CLAUDE_GROUP`]。
+    ///
+    /// 已在该分组时不再改动，管理员之后手动追加的其它分组会被保留。
+    fn mark_no_claude(&self, id: u64) {
+        let changed = {
+            let mut entries = self.entries.lock();
+            match entries.iter_mut().find(|e| e.id == id) {
+                Some(entry)
+                    if !entry
+                        .credentials
+                        .groups
+                        .iter()
+                        .any(|g| g == NO_CLAUDE_GROUP) =>
+                {
+                    tracing::warn!(
+                        credential_id = id,
+                        old_groups = ?entry.credentials.groups,
+                        "凭据模型列表不含 Claude 模型，分组改为 {}",
+                        NO_CLAUDE_GROUP
+                    );
+                    entry.credentials.groups = vec![NO_CLAUDE_GROUP.to_string()];
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed && let Err(e) = self.persist_credentials() {
+            tracing::warn!(credential_id = id, error = %e, "持久化 no_claude 分组失败");
+        }
+    }
+
+    /// 记录「该凭据调用该模型被上游声明无权限」，在模型缓存 TTL 内不再调度该组合。
+    ///
+    /// 同时在后台刷新该凭据的模型列表；列表里没有 Claude 模型时会顺带改到 `no_claude` 分组。
+    pub fn mark_model_restricted(self: &std::sync::Arc<Self>, id: u64, model: Option<&str>) {
+        if let Some(model) = model.filter(|m| !m.trim().is_empty()) {
+            let ttl = StdDuration::from_secs(self.config.model_cache_ttl_secs.max(60));
+            self.model_cache.lock().mark_restricted(id, model, ttl);
+        }
+        self.warm_model_cache_for(id);
     }
 
     /// 模型缓存是否需要刷新（缺失或超过 TTL）
@@ -2420,6 +2512,19 @@ impl MultiTokenManager {
                         {
                             return Err(UpstreamRateLimitError::local_rpm_limit(retry_after).into());
                         }
+                        // 作用域内启用的凭据都确认没有该模型的权限（如 no_claude 账号请求 Claude）：
+                        // 回 403 而不是「凭据已禁用」的 502，调用方才知道换模型而不是重试。
+                        if let Some(model) = model
+                            && self.no_enabled_credential_supports_model(&entries, model, group)
+                        {
+                            return Err(crate::kiro::error::UpstreamModelAccessRestrictedError {
+                                explanation: format!(
+                                    "No available account has access to model {}. You can continue using other available models.",
+                                    model
+                                ),
+                            }
+                            .into());
+                        }
                         // 注意：必须在 bail! 之前计算 available_count，
                         // 因为 available_count() 会尝试获取 entries 锁，
                         // 而此时我们已经持有该锁，会导致死锁
@@ -2449,6 +2554,23 @@ impl MultiTokenManager {
                 }
             }
         }
+    }
+
+    /// 作用域内至少有一个启用凭据，且它们全部因模型不支持被排除时返回 true。
+    ///
+    /// 调用方持有 `entries` 锁；这里只额外获取 `model_cache` 锁（顺序 entries → model_cache）。
+    fn no_enabled_credential_supports_model(
+        &self,
+        entries: &[CredentialEntry],
+        model: &str,
+        group: Option<&str>,
+    ) -> bool {
+        let mut in_scope = entries
+            .iter()
+            .filter(|e| !e.disabled && group_matches(&e.credentials.groups, group))
+            .peekable();
+        in_scope.peek().is_some()
+            && in_scope.all(|e| !self.entry_matches_request(e, Some(model), group))
     }
 
     /// 其它条件都满足的候选全部被本地 RPM 拦下时，返回最早可重试秒数；
@@ -3374,6 +3496,7 @@ impl MultiTokenManager {
                     endpoint: e.credentials.endpoint.clone(),
                     groups: e.credentials.groups.clone(),
                     source_channel: e.credentials.source_channel.clone(),
+                    has_claude_models: self.model_cache.lock().has_claude(e.id),
                 })
                 .collect(),
             current_id,
@@ -7925,6 +8048,78 @@ mod tests {
         // 删除凭据同时清缓存，并重建模型并集
         manager.delete_credential(1).unwrap();
         assert_eq!(manager.cached_model_support(2, Some("claude-opus-4.6")), CachedModelSupport::Unknown);
+    }
+
+    #[test]
+    fn credential_without_claude_models_moves_to_no_claude_group() {
+        let manager = manager_with_config(serde_json::json!({}), &[1, 2]);
+        manager.entries.lock()[1].credentials.groups = vec!["aws1".to_string()];
+        manager.set_model_cache_for_test(1, &["claude-sonnet-4.5"]);
+        manager.set_model_cache_for_test(2, &["gpt-5.6-sol", "glm-5"]);
+
+        // 任何凭据列表里都没有的 Claude 模型：无 Claude 的凭据判不支持，其它照旧 Unknown
+        assert_eq!(
+            manager.cached_model_support(2, Some("claude-opus-5.5")),
+            CachedModelSupport::Unsupported
+        );
+        assert_eq!(
+            manager.cached_model_support(1, Some("claude-opus-5.5")),
+            CachedModelSupport::Unknown
+        );
+        // 非 Claude 模型不受影响
+        assert_eq!(
+            manager.cached_model_support(2, Some("glm-5")),
+            CachedModelSupport::Confirmed
+        );
+
+        let snapshot = manager.snapshot();
+        let one = snapshot.entries.iter().find(|e| e.id == 1).unwrap();
+        let two = snapshot.entries.iter().find(|e| e.id == 2).unwrap();
+        assert_eq!(one.has_claude_models, Some(true));
+        assert!(one.groups.is_empty());
+        assert_eq!(two.has_claude_models, Some(false));
+        assert_eq!(two.groups, vec![NO_CLAUDE_GROUP.to_string()]);
+
+        // 已在 no_claude 分组时不再覆盖手动追加的分组
+        manager.entries.lock()[1]
+            .credentials
+            .groups
+            .push("aws2".to_string());
+        manager.set_model_cache_for_test(2, &["glm-5"]);
+        assert_eq!(
+            manager.snapshot().entries[1].groups,
+            vec![NO_CLAUDE_GROUP.to_string(), "aws2".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn group_without_model_access_returns_restricted_error() {
+        let manager = prioritized_manager(serde_json::json!({}), &[1, 2]);
+        manager.set_model_cache_for_test(1, &["glm-5"]);
+        manager.set_model_cache_for_test(2, &["claude-opus-4.6"]);
+        // #1 被改到 no_claude；该分组请求 Claude → 无权限错误
+        assert_eq!(
+            manager.snapshot().entries[0].groups,
+            vec![NO_CLAUDE_GROUP.to_string()]
+        );
+        let err = manager
+            .acquire_context_routed(Some("claude-opus-5.5"), Some(NO_CLAUDE_GROUP), &HashSet::new(), None)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.is::<crate::kiro::error::UpstreamModelAccessRestrictedError>());
+
+        // 同分组请求非 Claude 模型正常
+        assert_eq!(routed(&manager, Some("glm-5"), None).await.0, 1);
+
+        // 凭据只是被禁用（不是没权限）时，仍是原来的「凭据已禁用」错误
+        manager.set_disabled(1, true).unwrap();
+        let err = manager
+            .acquire_context_routed(Some("glm-5"), Some(NO_CLAUDE_GROUP), &HashSet::new(), None)
+            .await
+            .err()
+            .unwrap();
+        assert!(!err.is::<crate::kiro::error::UpstreamModelAccessRestrictedError>());
     }
 
     #[tokio::test]

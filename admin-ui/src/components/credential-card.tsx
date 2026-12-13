@@ -502,6 +502,16 @@ export function CredentialCard({
   // 分组 / 来源渠道（备注）徽章 —— 列表行中排在最前，保证单行时优先可见
   const metaBadges = (
     <>
+      {/* 模型列表里没有 Claude 模型：调用 Claude 会被上游以 200 + 拒答返回 */}
+      {credential.hasClaudeModels === false && (
+        <Badge
+          variant="destructive"
+          className="shrink-0"
+          title="该账号的模型列表中没有 Claude 模型，Claude 请求不会调度到此账号"
+        >
+          无 Claude 模型
+        </Badge>
+      )}
       {/* 账号所属分组 */}
       {(credential.groups ?? []).map((g) => (
         <Badge

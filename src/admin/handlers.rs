@@ -1850,6 +1850,10 @@ fn group_to_item(g: &super::groups::Group, state: &AdminState) -> super::types::
 
 /// GET /api/admin/groups
 pub async fn list_groups(State(state): State<AdminState>) -> impl IntoResponse {
+    // 凭据分组可能由后台自动写入（如 no_claude），列表前补登记到注册表
+    state
+        .groups
+        .bootstrap_from_existing(state.service.token_manager().list_credential_groups());
     let groups = state.groups.list();
     let items: Vec<super::types::GroupItem> =
         groups.iter().map(|g| group_to_item(g, &state)).collect();

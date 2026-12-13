@@ -48,6 +48,8 @@ export interface CredentialStatusItem {
   groups?: string[]
   /** 账号来源渠道（纯备注） */
   sourceChannel?: string
+  /** 模型列表是否含 Claude 模型（尚未拉取过模型列表时不返回） */
+  hasClaudeModels?: boolean
   /** 后端缓存的最近一次余额（5 分钟内） */
   balance?: BalanceResponse
   /** 余额缓存的更新时间（Unix 秒） */
@@ -597,7 +599,7 @@ export interface TraceAttempt {
   endpoint: string
   /** 上游 HTTP 状态码；null = 网络层失败 */
   httpStatus: number | null
-  /** success / quota_exhausted / account_throttled / local_rate_limited / account_suspended / auth_failed / transient / network_error / bad_request / unknown */
+  /** success / quota_exhausted / account_throttled / local_rate_limited / account_suspended / auth_failed / model_restricted / transient / network_error / bad_request / unknown */
   outcome: string
   /** 上游错误体片段（已截断） */
   errorSnippet: string | null

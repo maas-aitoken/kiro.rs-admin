@@ -59,6 +59,8 @@ pub struct UsageRecorder {
     dir: PathBuf,
     /// 保留天数（运行时可改），cleanup_old_logs 时读取。
     retention_days: std::sync::atomic::AtomicI64,
+    /// 最近一次记录请求的时间（Unix 秒），0 表示本进程启动后还没有请求。供无请求告警使用。
+    last_record_ts: std::sync::atomic::AtomicI64,
 }
 
 struct RecorderState {
@@ -88,6 +90,7 @@ impl UsageRecorder {
             }),
             dir,
             retention_days: std::sync::atomic::AtomicI64::new(retention_days.max(1)),
+            last_record_ts: std::sync::atomic::AtomicI64::new(0),
         }
     }
 
@@ -98,6 +101,11 @@ impl UsageRecorder {
 
     /// 同步写入一条记录。失败仅 warn，不阻塞请求。
     pub fn record(&self, rec: &UsageRecord) {
+        // 先记时间：即使下面写文件失败，请求也确实发生了
+        self.last_record_ts.store(
+            chrono::Utc::now().timestamp(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let line = match serde_json::to_string(rec) {
             Ok(s) => s,
             Err(e) => {
@@ -129,6 +137,12 @@ impl UsageRecorder {
             // 立即 flush，保证崩溃时不丢失最近一条
             let _ = w.flush();
         }
+    }
+
+    /// 最近一次记录请求的时间（Unix 秒），0 表示本进程启动后还没有请求
+    pub fn last_record_ts(&self) -> i64 {
+        self.last_record_ts
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// 获取保留天数

@@ -1221,6 +1221,10 @@ pub struct MultiTokenManager {
     session_affinity: SessionAffinity,
     /// 逐凭据模型列表缓存（模型感知路由）
     model_cache: Mutex<ModelCache>,
+    /// 模型列表事件发送端（每次成功拉取都会发送一条）
+    model_list_events_tx: tokio::sync::mpsc::Sender<ModelListEvent>,
+    /// 模型列表事件接收端，由监控通知取走一次
+    model_list_events_rx: Mutex<Option<tokio::sync::mpsc::Receiver<ModelListEvent>>>,
 }
 
 /// 单个凭据的模型列表缓存条目
@@ -1243,6 +1247,22 @@ fn is_claude_model(model: &str) -> bool {
 
 /// 模型列表里没有 Claude 模型的凭据会被自动改到这个分组
 pub const NO_CLAUDE_GROUP: &str = "no_claude";
+
+/// 模型列表事件队列容量。管理后台未启用时没有消费者，满了直接丢弃。
+const MODEL_LIST_EVENT_CAPACITY: usize = 1024;
+/// 事件里最多携带的模型 ID 数
+const MODEL_LIST_EVENT_MAX_IDS: usize = 10;
+
+/// 一次成功拉取模型列表的结果摘要，供监控通知使用
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelListEvent {
+    pub credential_id: u64,
+    pub has_claude: bool,
+    /// 模型总数
+    pub model_count: usize,
+    /// 排序后的前若干个模型 ID
+    pub sample_model_ids: Vec<String>,
+}
 
 /// 逐凭据模型列表缓存。
 ///
@@ -1673,6 +1693,8 @@ impl MultiTokenManager {
             config.session_affinity_enabled,
             config.session_affinity_ttl_secs,
         );
+        let (model_list_events_tx, model_list_events_rx) =
+            tokio::sync::mpsc::channel(MODEL_LIST_EVENT_CAPACITY);
         let manager = Self {
             config,
             proxy: Mutex::new(proxy),
@@ -1711,6 +1733,8 @@ impl MultiTokenManager {
             stats_dirty: AtomicBool::new(false),
             session_affinity,
             model_cache: Mutex::new(ModelCache::default()),
+            model_list_events_tx,
+            model_list_events_rx: Mutex::new(Some(model_list_events_rx)),
         };
 
         // 单凭据格式自动迁移：升级为数组格式，确保 token rotation 能写盘
@@ -2180,10 +2204,28 @@ impl MultiTokenManager {
             return;
         }
         let has_claude = models.iter().any(|m| is_claude_model(m));
+        let mut sample_model_ids: Vec<String> = models.iter().cloned().collect();
+        sample_model_ids.sort_unstable();
+        sample_model_ids.truncate(MODEL_LIST_EVENT_MAX_IDS);
+        let event = ModelListEvent {
+            credential_id: id,
+            has_claude,
+            model_count: models.len(),
+            sample_model_ids,
+        };
         self.model_cache.lock().insert(id, models);
         if !has_claude {
             self.mark_no_claude(id);
         }
+        // 队列满（没有消费者）时丢弃，不影响路由
+        let _ = self.model_list_events_tx.try_send(event);
+    }
+
+    /// 取走模型列表事件接收端。只能取一次，之后返回 None。
+    ///
+    /// 接收端在构造时就已创建，启动阶段的首轮刷新事件会先缓存在队列里。
+    pub fn take_model_list_events(&self) -> Option<tokio::sync::mpsc::Receiver<ModelListEvent>> {
+        self.model_list_events_rx.lock().take()
     }
 
     /// 把模型列表里没有 Claude 模型的凭据分组改为 [`NO_CLAUDE_GROUP`]。
@@ -8090,6 +8132,30 @@ mod tests {
             manager.snapshot().entries[1].groups,
             vec![NO_CLAUDE_GROUP.to_string(), "aws2".to_string()]
         );
+    }
+
+    #[test]
+    fn model_list_refresh_emits_events_for_monitor() {
+        let manager = manager_with_config(serde_json::json!({}), &[1, 2]);
+        let mut rx = manager.take_model_list_events().expect("接收端只能取一次");
+        assert!(manager.take_model_list_events().is_none());
+
+        manager.set_model_cache_for_test(1, &["claude-sonnet-4.5", "glm-5"]);
+        manager.set_model_cache_for_test(2, &["GPT-5.6-sol", "glm-5"]);
+        // 空列表不写缓存，也不发事件
+        manager.store_model_cache(2, &ListAvailableModelsResponse { models: vec![] });
+
+        let first = rx.try_recv().unwrap();
+        assert_eq!(first.credential_id, 1);
+        assert!(first.has_claude);
+        assert_eq!(first.model_count, 2);
+
+        let second = rx.try_recv().unwrap();
+        assert_eq!(second.credential_id, 2);
+        assert!(!second.has_claude);
+        assert_eq!(second.sample_model_ids, vec!["glm-5", "gpt-5.6-sol"]);
+
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

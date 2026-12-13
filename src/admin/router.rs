@@ -18,7 +18,8 @@ use super::{
         disable_quota_exceeded, enable_overage_all, export_credentials, force_refresh_token,
         get_account_throttle_config, get_accounts_usage, get_all_credentials,
         get_credential_balance, get_credential_models, get_global_proxy, get_load_balancing_mode,
-        get_log_governance_config, get_proxy_balancing_mode, get_proxy_pool,
+        get_log_governance_config, get_monitor_config, set_monitor_config,
+        test_monitor_notification, get_proxy_balancing_mode, get_proxy_pool,
         get_quota_reset_recovery_config, get_retry_policy, get_tool_compatibility_mode, get_update_config, list_client_keys, list_groups, list_model_mappings, list_traces,
         poll_idc_login, poll_idc_relogin, poll_social_login, poll_social_relogin,
         pull_update_image, replace_model_mappings, reset_all_success_count, reset_client_key_stats,
@@ -168,6 +169,11 @@ pub fn create_admin_router(state: AdminState) -> Router {
             "/config/log-governance",
             get(get_log_governance_config).put(set_log_governance_config),
         )
+        .route(
+            "/config/monitor",
+            get(get_monitor_config).put(set_monitor_config),
+        )
+        .route("/config/monitor/test", post(test_monitor_notification))
         .route(
             "/config/global-proxy",
             get(get_global_proxy).put(set_global_proxy),

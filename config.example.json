@@ -28,5 +28,23 @@
   "updateAutoApplyTime": "03:00",
   "traceEnabled": true,
   "traceRetentionDays": 7,
-  "usageLogRetentionDays": 31
+  "usageLogRetentionDays": 31,
+  "monitor": {
+    "enabled": false,
+    "channels": [
+      {
+        "id": "wecom-ops",
+        "kind": "wecom",
+        "name": "运维群",
+        "webhookUrl": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=YOUR_KEY",
+        "enabled": true
+      }
+    ],
+    "usageAlertEnabled": true,
+    "usageThresholdPercent": 90,
+    "noClaudeAlertEnabled": true,
+    "idleAlertEnabled": true,
+    "idleThresholdsMinutes": [10, 30],
+    "quietPeriods": []
+  }
 }

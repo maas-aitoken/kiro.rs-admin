@@ -1,7 +1,7 @@
 import { forwardRef, useEffect, useState, type ComponentPropsWithoutRef } from 'react'
 import {
   Activity, RefreshCw, UploadCloud, Settings, Key, Wand2, Eye, EyeOff, Copy,
-  MoreHorizontal, ShieldAlert, ShieldCheck, Gauge, Shuffle, SlidersHorizontal,
+  MoreHorizontal, ShieldAlert, ShieldCheck, Gauge, Shuffle, SlidersHorizontal, BellRing,
 } from 'lucide-react'
 import { useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
@@ -32,6 +32,7 @@ import { extractErrorMessage, generateApiKey } from '@/lib/utils'
 import { ImageUpdateDialog } from '@/components/image-update-dialog'
 import { ModelMappingsDialog } from '@/components/model-mappings-dialog'
 import { AdvancedSettingsDialog } from '@/components/advanced-settings-dialog'
+import { MonitorSettingsDialog } from '@/components/monitor-settings-dialog'
 
 /**
  * 顶栏右侧通用工具栏：负载均衡切换、刷新、在线更新、设置（Key 管理）。
@@ -56,6 +57,7 @@ export function TopbarTools({ compact = false }: TopbarToolsProps) {
   const [imageUpdateOpen, setImageUpdateOpen] = useState(false)
   const [modelMappingsOpen, setModelMappingsOpen] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [monitorOpen, setMonitorOpen] = useState(false)
   const [keyDialogOpen, setKeyDialogOpen] = useState(false)
   const [newKey, setNewKey] = useState('')
   const [showPlain, setShowPlain] = useState(false)
@@ -127,6 +129,7 @@ export function TopbarTools({ compact = false }: TopbarToolsProps) {
     openImageUpdate: () => setImageUpdateOpen(true),
     openModelMappings: () => setModelMappingsOpen(true),
     openAdvanced: () => setAdvancedOpen(true),
+    openMonitor: () => setMonitorOpen(true),
     openKeyDialog,
     retryPolicy,
     setRetryPolicy: (mode: RetryMode, customPolicy?: RetryPolicy | null) =>
@@ -153,6 +156,7 @@ export function TopbarTools({ compact = false }: TopbarToolsProps) {
       <ImageUpdateDialog open={imageUpdateOpen} onOpenChange={setImageUpdateOpen} />
       <ModelMappingsDialog open={modelMappingsOpen} onOpenChange={setModelMappingsOpen} />
       <AdvancedSettingsDialog open={advancedOpen} onOpenChange={setAdvancedOpen} />
+      <MonitorSettingsDialog open={monitorOpen} onOpenChange={setMonitorOpen} />
 
       <Dialog
         open={keyDialogOpen}
@@ -262,6 +266,7 @@ interface ToolControls {
   openImageUpdate: () => void
   openModelMappings: () => void
   openAdvanced: () => void
+  openMonitor: () => void
   openKeyDialog: () => void
   retryPolicy?: RetryPolicyConfig
   setRetryPolicy: (mode: RetryMode, customPolicy?: RetryPolicy | null) => void
@@ -288,6 +293,7 @@ function FullTools({ controls }: { controls: ToolControls }) {
         onOpenKeyDialog={controls.openKeyDialog}
         onOpenModelMappings={controls.openModelMappings}
         onOpenAdvanced={controls.openAdvanced}
+        onOpenMonitor={controls.openMonitor}
       />
     </>
   )
@@ -333,6 +339,9 @@ function CompactTools({ controls }: { controls: ToolControls }) {
         <ToolCompatibilityItems />
         <DropdownMenuItem onSelect={controls.openAdvanced}>
           <SlidersHorizontal />高级设置（自愈 / 超时 / 粘性 / 响应头）
+        </DropdownMenuItem>
+        <DropdownMenuItem onSelect={controls.openMonitor}>
+          <BellRing />监控通知（用量 / 无请求告警）
         </DropdownMenuItem>
         <DropdownMenuLabel>模型</DropdownMenuLabel>
         <DropdownMenuItem onSelect={controls.openModelMappings}>
@@ -668,10 +677,12 @@ function KeySettingsMenu({
   onOpenKeyDialog,
   onOpenModelMappings,
   onOpenAdvanced,
+  onOpenMonitor,
 }: {
   onOpenKeyDialog: () => void
   onOpenModelMappings: () => void
   onOpenAdvanced: () => void
+  onOpenMonitor: () => void
 }) {
   return (
     <DropdownMenu>
@@ -686,6 +697,9 @@ function KeySettingsMenu({
         <ToolCompatibilityItems />
         <DropdownMenuItem onSelect={onOpenAdvanced}>
           <SlidersHorizontal />高级设置（自愈 / 超时 / 粘性 / 响应头）
+        </DropdownMenuItem>
+        <DropdownMenuItem onSelect={onOpenMonitor}>
+          <BellRing />监控通知（用量 / 无请求告警）
         </DropdownMenuItem>
         <DropdownMenuLabel>模型</DropdownMenuLabel>
         <DropdownMenuItem onSelect={onOpenModelMappings}>

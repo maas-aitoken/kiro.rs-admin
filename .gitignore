@@ -11,6 +11,8 @@
 /admin-ui/tsconfig.tsbuildinfo
 /credentials.*
 /kiro_balance_cache.json
+# 监控通知告警去重状态（运行时产物）
+/monitor_alert_state.json
 /kiro_stats.json
 # 中转层缓存计量落盘（运行时产物，不入库）
 /cache_metering.json

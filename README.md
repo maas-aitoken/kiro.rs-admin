@@ -262,6 +262,7 @@ Codex 手动执行 `/compact` 或达到上下文阈值时，服务会识别 Resp
 | `/api/admin/traces`                   | 请求链路追踪查询                 |
 | `/api/admin/proxy-pool`               | 代理池                           |
 | `/api/admin/config/*`                 | 运行时配置                       |
+| `/api/admin/config/monitor`           | 监控通知配置；`POST /api/admin/config/monitor/test` 发送测试通知 |
 | `/api/admin/auth/*`                   | Social / IdC 登录流程            |
 | `/api/admin/system/update/*`          | 在线更新、回退、版本检查         |
 
@@ -813,6 +814,28 @@ Admin 还提供：
 - 凭据负载均衡、代理负载均衡、普通 429 重试策略、账号级风控故障转移配置。
 - trace / usage log 保留策略。
 - 在线更新、自动更新和回退。
+
+### 监控通知
+
+设置菜单 →「监控通知」，通过企业微信、飞书、钉钉的群机器人发送告警，默认关闭。配置保存在 `config.json` 的 `monitor` 字段，修改后立即生效。
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `false` | 总开关 |
+| `channels` | `[]` | 群机器人列表，`kind` 为 `wecom` / `feishu` / `dingtalk`；`secret` 是飞书「签名校验」或钉钉「加签」的密钥，可选 |
+| `usageAlertEnabled` | `true` | 用量告警开关 |
+| `usageThresholdPercent` | `90` | 单个账号用量达到该百分比时通知，1 到 100 |
+| `noClaudeAlertEnabled` | `true` | 无 Claude 模型告警开关 |
+| `idleAlertEnabled` | `true` | 无请求告警开关 |
+| `idleThresholdsMinutes` | `[10, 30]` | 多级阈值（分钟）。距最近一条请求日志的时长每跨过一档通知一次 |
+| `quietPeriods` | `[]` | 免打扰时段，如 `[{"start": "23:00", "end": "08:00"}]`，按服务器本地时区判断，结束早于开始表示跨零点。默认为空，全天通知 |
+
+- 用量告警：数据来自余额后台刷新（默认每 5 分钟一轮，`balanceRefreshIntervalSecs` 为 0 时没有数据来源）。同一账号超过阈值后只通知一次，用量回落到阈值以下后再次超过会重新通知。已禁用的账号不检查。
+- 无 Claude 模型告警：拉取或刷新模型列表时（后台每 `modelCacheTtlSecs / 2` 秒刷新一次，默认 30 分钟；也包括管理后台查询模型列表、新增凭据），发现账号的模型列表里没有 Claude 模型就通知，内容包含账号和部分模型 ID。这类账号会被自动移到 `no_claude` 分组。同一账号只通知一次，模型列表恢复 Claude 后再次消失会重新通知；同一轮刷新的多个账号合并成一条消息。没发出去的告警（免打扰、发送失败）在下一次刷新到该账号时补发。
+- 无请求告警：每 30 秒检查一次。请求恢复后发送一条恢复通知。服务重启后从启动时刻开始计时。
+- 免打扰时段内不发送任何告警。用量告警和无 Claude 模型告警在时段结束后的下一轮刷新补发；无请求告警从时段结束时刻重新计时。
+- 钉钉机器人的安全设置如果选「自定义关键词」，关键词填 `kiro.rs`，所有通知标题都包含它。
+- webhook 地址必须是 `https://`。Admin API 返回的地址经过脱敏，密钥只返回是否已设置。
 
 <a id="proxy-region"></a>
 

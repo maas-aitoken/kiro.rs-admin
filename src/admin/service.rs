@@ -48,6 +48,12 @@ use super::types::{
     StartSocialLoginResponse, UpdateCheckInfo, UpdateConfigResponse, UpdateCredentialRequest,
     UpdateRefreshTokenRequest,
 };
+use super::monitor::{self, IdleEvent, Monitor, NoClaudeSample, Notification, UsageSample};
+use super::types::{
+    MonitorChannelResponse, MonitorConfigResponse, SetMonitorConfigRequest,
+    TestMonitorNotificationRequest, TestMonitorNotificationResponse,
+};
+use crate::model::monitor::{MonitorConfig, NotifyChannel};
 
 /// 余额缓存过期时间（秒），5 分钟
 const BALANCE_CACHE_TTL_SECS: i64 = 300;
@@ -211,6 +217,10 @@ pub struct AdminService {
     trace_store: Option<crate::admin::trace_db::SharedTraceStore>,
     /// 用量日志记录器（用于日志治理：保留天数运行时可改）
     usage_recorder: Option<crate::admin::usage_stats::SharedRecorder>,
+    /// 监控通知运行时状态（配置 + 告警去重）
+    monitor: Arc<Monitor>,
+    /// 余额后台刷新是否已启动；未启动时用量告警没有数据来源
+    balance_refresh_enabled: std::sync::atomic::AtomicBool,
     /// 与 Anthropic 路由共享的 KiroProvider，用于 Admin 显式响应测试。
     kiro_provider: Option<Arc<KiroProvider>>,
     /// 与 Anthropic 路由共享的缓存计量表（运行时开关 + 统计）
@@ -539,6 +549,13 @@ impl AdminService {
 
         let balance_cache = Self::load_balance_cache_from(&cache_path);
         let update_config = RuntimeUpdateConfig::from_config(token_manager.config());
+        let monitor = Arc::new(Monitor::new(
+            token_manager.config().monitor.clone(),
+            token_manager
+                .cache_dir()
+                .map(|d| d.join("monitor_alert_state.json")),
+            Utc::now().timestamp(),
+        ));
 
         let svc = Self {
             token_manager,
@@ -552,6 +569,8 @@ impl AdminService {
             social_sessions: Arc::new(Mutex::new(HashMap::new())),
             trace_store: None,
             usage_recorder: None,
+            monitor,
+            balance_refresh_enabled: std::sync::atomic::AtomicBool::new(false),
             kiro_provider: None,
             cache_meter: None,
             custom_headers: None,
@@ -1157,6 +1176,8 @@ impl AdminService {
             tracing::info!("余额后台刷新已关闭（balanceRefreshIntervalSecs = 0）");
             return;
         }
+        self.balance_refresh_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let svc = Arc::clone(self);
         tokio::spawn(async move {
             // 启动后稍等片刻，让上游/Token Manager 准备就绪
@@ -1170,7 +1191,345 @@ impl AdminService {
                     err,
                     started.elapsed().as_secs_f32()
                 );
+                svc.check_usage_alerts().await;
                 tokio::time::sleep(interval).await;
+            }
+        });
+    }
+
+    // ============ 监控通知 ============
+
+    /// 读取监控通知配置（webhook 地址脱敏、密钥只返回是否已设置）
+    pub fn get_monitor_config(&self) -> MonitorConfigResponse {
+        let cfg = self.monitor.config();
+        let now = chrono::Local::now();
+        MonitorConfigResponse {
+            enabled: cfg.enabled,
+            channels: cfg
+                .channels
+                .iter()
+                .map(|c| MonitorChannelResponse {
+                    id: c.id.clone(),
+                    kind: c.kind,
+                    name: c.name.clone(),
+                    webhook_url_masked: monitor::mask_webhook_url(&c.webhook_url),
+                    secret_set: c.secret.as_deref().is_some_and(|s| !s.is_empty()),
+                    enabled: c.enabled,
+                })
+                .collect(),
+            usage_alert_enabled: cfg.usage_alert_enabled,
+            usage_threshold_percent: cfg.usage_threshold_percent,
+            no_claude_alert_enabled: cfg.no_claude_alert_enabled,
+            idle_alert_enabled: cfg.idle_alert_enabled,
+            idle_thresholds_minutes: cfg.idle_thresholds_minutes.clone(),
+            in_quiet_period: cfg.is_quiet_at(now.time()),
+            quiet_periods: cfg.quiet_periods,
+            server_time: now.format("%H:%M").to_string(),
+            balance_refresh_enabled: self
+                .balance_refresh_enabled
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// 更新监控通知配置（整体替换）：运行时立即生效 + 持久化到 config.json。
+    ///
+    /// 渠道按 `id` 与已保存的渠道对应：webhook 地址留空、密钥缺省时沿用原值，
+    /// 这样前端不需要拿到明文就能编辑其它字段。
+    pub fn set_monitor_config(
+        &self,
+        req: SetMonitorConfigRequest,
+    ) -> Result<MonitorConfigResponse, AdminServiceError> {
+        let current = self.monitor.config();
+        let mut seen_ids = HashSet::new();
+        let mut channels = Vec::with_capacity(req.channels.len());
+        for c in req.channels {
+            let existing = c
+                .id
+                .as_deref()
+                .and_then(|id| current.channels.iter().find(|e| e.id == id));
+            if let Some(e) = existing {
+                if !seen_ids.insert(e.id.clone()) {
+                    return Err(AdminServiceError::InvalidRequest(format!(
+                        "通知渠道 ID 重复: {}",
+                        e.id
+                    )));
+                }
+            }
+            let webhook_url = match c.webhook_url.filter(|u| !u.trim().is_empty()) {
+                Some(url) => url,
+                None => existing.map(|e| e.webhook_url.clone()).ok_or_else(|| {
+                    AdminServiceError::InvalidRequest(format!(
+                        "{} 渠道缺少 webhook 地址",
+                        c.kind.label()
+                    ))
+                })?,
+            };
+            let secret = match c.secret {
+                Some(s) => Some(s),
+                None => existing.and_then(|e| e.secret.clone()),
+            };
+            channels.push(NotifyChannel {
+                id: existing
+                    .map(|e| e.id.clone())
+                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                kind: c.kind,
+                name: c.name,
+                webhook_url,
+                secret,
+                enabled: c.enabled,
+            });
+        }
+
+        let mut config = MonitorConfig {
+            enabled: req.enabled,
+            channels,
+            usage_alert_enabled: req.usage_alert_enabled,
+            usage_threshold_percent: req.usage_threshold_percent,
+            no_claude_alert_enabled: req.no_claude_alert_enabled,
+            idle_alert_enabled: req.idle_alert_enabled,
+            idle_thresholds_minutes: req.idle_thresholds_minutes,
+            quiet_periods: req.quiet_periods,
+        };
+        config
+            .normalize_and_validate()
+            .map_err(AdminServiceError::InvalidRequest)?;
+
+        self.monitor.set_config(config.clone());
+        if let Err(e) = self.persist_monitor_config(&config) {
+            tracing::warn!("持久化监控通知配置失败（运行时已生效）: {}", e);
+        }
+        Ok(self.get_monitor_config())
+    }
+
+    fn persist_monitor_config(&self, monitor_config: &MonitorConfig) -> anyhow::Result<()> {
+        use anyhow::Context;
+        let config_path = match self.token_manager.config().config_path() {
+            Some(p) => p.to_path_buf(),
+            None => {
+                tracing::warn!("配置文件路径未知，监控通知配置仅在当前进程生效");
+                return Ok(());
+            }
+        };
+        let mut config = Config::load(&config_path)
+            .with_context(|| format!("重新加载配置失败: {}", config_path.display()))?;
+        config.monitor = monitor_config.clone();
+        config
+            .save()
+            .with_context(|| format!("持久化监控通知配置失败: {}", config_path.display()))?;
+        Ok(())
+    }
+
+    /// 通知用的 HTTP Client：跟随全局代理与 TLS 后端设置
+    fn build_notify_client(&self) -> Result<reqwest::Client, AdminServiceError> {
+        crate::http_client::build_client(
+            self.token_manager.proxy().as_ref(),
+            monitor::NOTIFY_TIMEOUT_SECS,
+            self.token_manager.config().tls_backend,
+        )
+        .map_err(|e| AdminServiceError::InternalError(format!("创建通知 HTTP Client 失败: {}", e)))
+    }
+
+    /// 向所有已启用渠道发送通知；至少一个渠道成功返回 true。
+    /// 没有可用渠道时返回 false，调用方不会记为"已通知"，配置好渠道后会补发。
+    async fn send_monitor_notification(&self, cfg: &MonitorConfig, n: &Notification) -> bool {
+        let channels: Vec<NotifyChannel> =
+            cfg.channels.iter().filter(|c| c.enabled).cloned().collect();
+        if channels.is_empty() {
+            tracing::debug!("监控通知未配置可用渠道，跳过发送: {}", n.title);
+            return false;
+        }
+        let client = match self.build_notify_client() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("{}", e);
+                return false;
+            }
+        };
+        monitor::send_to_channels(&client, &channels, n)
+            .await
+            .iter()
+            .any(|r| r.ok)
+    }
+
+    /// 用已保存的配置发送一条测试通知（不受总开关和免打扰时段限制）
+    pub async fn test_monitor_notification(
+        &self,
+        req: TestMonitorNotificationRequest,
+    ) -> Result<TestMonitorNotificationResponse, AdminServiceError> {
+        let cfg = self.monitor.config();
+        let channels: Vec<NotifyChannel> = match req.channel_id.as_deref() {
+            Some(id) => cfg.channels.iter().filter(|c| c.id == id).cloned().collect(),
+            None => cfg.channels.iter().filter(|c| c.enabled).cloned().collect(),
+        };
+        if channels.is_empty() {
+            return Err(AdminServiceError::InvalidRequest(
+                "没有可测试的通知渠道，请先添加并保存".to_string(),
+            ));
+        }
+        let client = self.build_notify_client()?;
+        let n = Notification::new(
+            "kiro.rs 监控通知测试",
+            vec![
+                "这是一条测试消息，收到说明通知渠道配置正确。".to_string(),
+                format!(
+                    "发送时间：{}",
+                    chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+                ),
+            ],
+        );
+        Ok(TestMonitorNotificationResponse {
+            results: monitor::send_to_channels(&client, &channels, &n).await,
+        })
+    }
+
+    /// 用量告警检查：余额后台刷新每跑完一轮调用一次。
+    ///
+    /// 免打扰时段内不检查也不记标记，时段结束后的下一轮会补发。
+    pub async fn check_usage_alerts(&self) {
+        /// 余额数据超过这个时长视为过期，不据此告警
+        const MAX_BALANCE_AGE_SECS: f64 = 3600.0;
+
+        let cfg = self.monitor.config();
+        if !cfg.enabled
+            || !cfg.usage_alert_enabled
+            || cfg.is_quiet_at(chrono::Local::now().time())
+        {
+            return;
+        }
+        let snapshot = self.token_manager.snapshot();
+        let now_ts = Utc::now().timestamp();
+        let existing_ids: HashSet<u64> = snapshot.entries.iter().map(|e| e.id).collect();
+        let samples: Vec<UsageSample> = {
+            let cache = self.balance_cache.lock();
+            snapshot
+                .entries
+                .iter()
+                .filter(|e| !e.disabled)
+                .filter_map(|e| {
+                    let cached = cache.get(&e.id)?;
+                    if now_ts as f64 - cached.cached_at > MAX_BALANCE_AGE_SECS {
+                        return None;
+                    }
+                    Some(UsageSample {
+                        id: e.id,
+                        email: e.email.clone(),
+                        current_usage: cached.data.current_usage,
+                        usage_limit: cached.data.usage_limit,
+                        usage_percentage: cached.data.usage_percentage,
+                        next_reset_at: cached.data.next_reset_at,
+                    })
+                })
+                .collect()
+        };
+        let due = self
+            .monitor
+            .usage_alerts_due(&samples, &existing_ids, cfg.usage_threshold_percent);
+        if due.is_empty() {
+            return;
+        }
+        let n = monitor::usage_notification(&due, cfg.usage_threshold_percent);
+        if self.send_monitor_notification(&cfg, &n).await {
+            tracing::info!("已发送用量告警：{} 个账号", due.len());
+            self.monitor
+                .mark_usage_alerted(due.iter().map(|s| s.id), now_ts);
+        }
+    }
+
+    /// 启动「无 Claude 模型」监控：消费 TokenManager 的模型列表事件。
+    ///
+    /// 事件来自所有成功的模型列表拉取（后台定期刷新、管理后台查询、新增凭据预热、
+    /// 上游声明无权限后的刷新）。后台刷新是并发进行的，收到第一条事件后再等
+    /// 5 秒把同一轮的事件合并成一条通知。
+    ///
+    /// 告警未发出（监控关闭、免打扰、发送失败）时不记标记，下一次刷新到同一账号时再通知。
+    pub fn start_model_list_monitor(self: &Arc<Self>) {
+        const BATCH_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+        let Some(mut rx) = self.token_manager.take_model_list_events() else {
+            tracing::warn!("模型列表事件已被其它任务接管，无 Claude 模型告警不可用");
+            return;
+        };
+        let svc = Arc::clone(self);
+        tokio::spawn(async move {
+            while let Some(first) = rx.recv().await {
+                let mut batch = vec![first];
+                let deadline = tokio::time::Instant::now() + BATCH_WINDOW;
+                while let Ok(Some(event)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+                    batch.push(event);
+                }
+                svc.handle_model_list_events(&batch).await;
+            }
+        });
+    }
+
+    async fn handle_model_list_events(&self, events: &[crate::kiro::token_manager::ModelListEvent]) {
+        let snapshot = self.token_manager.snapshot();
+        let existing_ids: HashSet<u64> = snapshot.entries.iter().map(|e| e.id).collect();
+        // 先更新标记（重新出现 Claude 的账号重新武装），再判断是否发送
+        let due = self.monitor.no_claude_alerts_due(events, &existing_ids);
+        if due.is_empty() {
+            return;
+        }
+        let cfg = self.monitor.config();
+        if !cfg.enabled
+            || !cfg.no_claude_alert_enabled
+            || cfg.is_quiet_at(chrono::Local::now().time())
+        {
+            return;
+        }
+        let samples: Vec<NoClaudeSample> = due
+            .iter()
+            .map(|e| NoClaudeSample {
+                id: e.credential_id,
+                email: snapshot
+                    .entries
+                    .iter()
+                    .find(|c| c.id == e.credential_id)
+                    .and_then(|c| c.email.clone()),
+                model_count: e.model_count,
+                sample_model_ids: e.sample_model_ids.clone(),
+            })
+            .collect();
+        let n = monitor::no_claude_notification(&samples);
+        if self.send_monitor_notification(&cfg, &n).await {
+            tracing::info!("已发送无 Claude 模型告警：{} 个账号", samples.len());
+            self.monitor
+                .mark_no_claude_alerted(samples.iter().map(|s| s.id), Utc::now().timestamp());
+        }
+    }
+
+    /// 启动无请求监控：每 30 秒检查一次距最近一条请求日志的时长，
+    /// 跨过 `idleThresholdsMinutes` 的某一档时通知，请求恢复后再通知一次。
+    pub fn start_idle_monitor(self: &Arc<Self>) {
+        let svc = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let cfg = svc.monitor.config();
+                let active = cfg.enabled
+                    && cfg.idle_alert_enabled
+                    && !cfg.is_quiet_at(chrono::Local::now().time());
+                let last_request_ts = svc
+                    .usage_recorder
+                    .as_ref()
+                    .map(|r| r.last_record_ts())
+                    .unwrap_or(0);
+                let Some(event) = svc.monitor.idle_tick(
+                    Utc::now().timestamp(),
+                    last_request_ts,
+                    active,
+                    &cfg.idle_thresholds_minutes,
+                ) else {
+                    continue;
+                };
+                let sent = svc
+                    .send_monitor_notification(&cfg, &monitor::idle_notification(event))
+                    .await;
+                if let (true, IdleEvent::Alert { level_minutes, .. }) = (sent, event) {
+                    tracing::info!("已发送无请求告警：阈值 {} 分钟", level_minutes);
+                    svc.monitor.idle_mark_fired(level_minutes);
+                }
             }
         });
     }

@@ -128,3 +128,84 @@ export const getCustomHeaders = () =>
   getJson<{ headers: CustomHeaderRule[] }>('/config/custom-headers')
 export const setCustomHeaders = (headers: CustomHeaderRule[]) =>
   putJson<{ headers: CustomHeaderRule[] }>('/config/custom-headers', { headers })
+
+// ============ 监控通知 ============
+
+export type NotifyChannelKind = 'wecom' | 'feishu' | 'dingtalk'
+
+export interface MonitorChannel {
+  id: string
+  kind: NotifyChannelKind
+  name: string
+  /** 脱敏后的 webhook 地址，仅用于展示 */
+  webhookUrlMasked: string
+  secretSet: boolean
+  enabled: boolean
+}
+
+export interface QuietPeriod {
+  /** HH:MM，服务器本地时区 */
+  start: string
+  end: string
+}
+
+export interface MonitorConfig {
+  enabled: boolean
+  channels: MonitorChannel[]
+  usageAlertEnabled: boolean
+  usageThresholdPercent: number
+  noClaudeAlertEnabled: boolean
+  idleAlertEnabled: boolean
+  idleThresholdsMinutes: number[]
+  quietPeriods: QuietPeriod[]
+  /** 只读：服务器本地时间 HH:MM */
+  serverTime: string
+  /** 只读：当前是否处于免打扰时段 */
+  inQuietPeriod: boolean
+  /** 只读：余额后台刷新是否开启（关闭时用量告警没有数据来源） */
+  balanceRefreshEnabled: boolean
+}
+
+export interface SetMonitorChannel {
+  /** 已保存渠道的 ID；新增渠道不传 */
+  id?: string
+  kind: NotifyChannelKind
+  name: string
+  /** 已保存渠道不传表示沿用原地址 */
+  webhookUrl?: string
+  /** 不传 = 沿用原密钥；空串 = 清除 */
+  secret?: string
+  enabled: boolean
+}
+
+export interface SetMonitorConfig {
+  enabled: boolean
+  channels: SetMonitorChannel[]
+  usageAlertEnabled: boolean
+  usageThresholdPercent: number
+  noClaudeAlertEnabled: boolean
+  idleAlertEnabled: boolean
+  idleThresholdsMinutes: number[]
+  quietPeriods: QuietPeriod[]
+}
+
+export interface MonitorTestResult {
+  id: string
+  kind: NotifyChannelKind
+  name: string
+  ok: boolean
+  error?: string
+}
+
+export const getMonitorConfig = () => getJson<MonitorConfig>('/config/monitor')
+export const setMonitorConfig = (body: SetMonitorConfig) =>
+  putJson<MonitorConfig>('/config/monitor', body)
+export async function testMonitorNotification(channelId?: string): Promise<MonitorTestResult[]> {
+  const { data } = await api.post<{ results: MonitorTestResult[] }>(
+    '/config/monitor/test',
+    channelId ? { channelId } : {},
+    // 每个渠道最多重试一次，留足时间
+    { timeout: 40000 },
+  )
+  return data.results
+}

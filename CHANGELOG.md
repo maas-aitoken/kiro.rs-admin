@@ -6,6 +6,16 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### ✨ 新功能 — 监控通知（企业微信 / 飞书 / 钉钉群机器人，默认关闭）
+
+- 用量告警：单个账号用量达到 `usageThresholdPercent`（默认 90）时通知。数据来自余额后台刷新，同一账号只通知一次，用量回落后重新生效；同一轮多个账号合并成一条消息。
+- 无 Claude 模型告警（`noClaudeAlertEnabled`，默认开启）：拉取或刷新模型列表时发现账号没有 Claude 模型就通知，同一轮刷新合并成一条消息。同一账号只通知一次，模型列表恢复 Claude 后重新生效。
+- 无请求告警：距最近一条请求日志的时长跨过 `idleThresholdsMinutes`（默认 `[10, 30]`）的每一档时通知一次，请求恢复后发送恢复通知。
+- 免打扰时段 `quietPeriods`：默认为空即全天通知；支持多个时段和跨零点，按服务器本地时区判断。
+- 渠道：企业微信（markdown）、钉钉（markdown，支持加签）、飞书（文本，支持签名校验），可配置多个，告警发往所有已启用渠道；发送跟随全局代理设置，失败重试一次。
+- 配置保存在 `config.json` 的 `monitor` 字段；Admin API 新增 `GET` / `PUT /api/admin/config/monitor` 与 `POST /api/admin/config/monitor/test`，返回的 webhook 地址脱敏；Admin UI：设置菜单 →「监控通知」。
+- 用量告警和无 Claude 模型告警的去重状态保存在凭据目录的 `monitor_alert_state.json`，重启后不重复通知。
+
 ### ✨ 新功能 — 文档块支持 PDF（`source.type` 为 `url` / `base64` / `text`）
 
 - `/v1/messages` 与 `/cc/v1/messages` 的 `{"type": "document", "source": {"type": "url", "url": "https://..."}}` 此前被转换器整块忽略，模型看不到文档。现在服务端下载 PDF、提取文字层，把文档块改写成文本块后发给上游；`base64`（`application/pdf`）和 `text`（`text/plain`）来源同样处理，`tool_result` 里的文档块也覆盖。

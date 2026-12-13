@@ -860,6 +860,96 @@ pub struct SetLogGovernanceConfigRequest {
     pub usage_log_retention_days: Option<u32>,
 }
 
+// ============ 监控通知 ============
+
+/// 通知渠道（响应）：webhook 地址脱敏，密钥只返回是否已设置
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorChannelResponse {
+    pub id: String,
+    pub kind: crate::model::monitor::NotifyChannelKind,
+    pub name: String,
+    pub webhook_url_masked: String,
+    pub secret_set: bool,
+    pub enabled: bool,
+}
+
+/// 监控通知配置响应
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorConfigResponse {
+    pub enabled: bool,
+    pub channels: Vec<MonitorChannelResponse>,
+    pub usage_alert_enabled: bool,
+    pub usage_threshold_percent: f64,
+    pub no_claude_alert_enabled: bool,
+    pub idle_alert_enabled: bool,
+    pub idle_thresholds_minutes: Vec<u64>,
+    pub quiet_periods: Vec<crate::model::monitor::QuietPeriod>,
+    /// 只读：服务器本地时间（HH:MM），免打扰时段按它判断
+    pub server_time: String,
+    /// 只读：当前是否处于免打扰时段
+    pub in_quiet_period: bool,
+    /// 只读：余额后台刷新是否开启；关闭时用量告警没有数据来源
+    pub balance_refresh_enabled: bool,
+}
+
+/// 通知渠道（请求）
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetMonitorChannelRequest {
+    /// 已保存渠道的 ID；新增渠道不传
+    #[serde(default)]
+    pub id: Option<String>,
+    pub kind: crate::model::monitor::NotifyChannelKind,
+    #[serde(default)]
+    pub name: String,
+    /// 已保存的渠道留空表示沿用原地址
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    /// 缺省 = 沿用原密钥；空串 = 清除；其它 = 更新
+    #[serde(default)]
+    pub secret: Option<String>,
+    #[serde(default = "default_monitor_channel_enabled")]
+    pub enabled: bool,
+}
+
+fn default_monitor_channel_enabled() -> bool {
+    true
+}
+
+/// 更新监控通知配置（整体替换）
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetMonitorConfigRequest {
+    pub enabled: bool,
+    pub channels: Vec<SetMonitorChannelRequest>,
+    pub usage_alert_enabled: bool,
+    pub usage_threshold_percent: f64,
+    /// 旧版前端不传时默认开启
+    #[serde(default = "default_monitor_channel_enabled")]
+    pub no_claude_alert_enabled: bool,
+    pub idle_alert_enabled: bool,
+    pub idle_thresholds_minutes: Vec<u64>,
+    pub quiet_periods: Vec<crate::model::monitor::QuietPeriod>,
+}
+
+/// 发送测试通知
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestMonitorNotificationRequest {
+    /// 只测试指定渠道（包括已停用的）；缺省测试所有已启用渠道
+    #[serde(default)]
+    pub channel_id: Option<String>,
+}
+
+/// 测试通知结果
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestMonitorNotificationResponse {
+    pub results: Vec<crate::admin::monitor::ChannelSendResult>,
+}
+
 // ============ 代理池 ============
 
 /// 代理池条目

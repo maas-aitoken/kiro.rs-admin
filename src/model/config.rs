@@ -461,6 +461,10 @@ pub struct Config {
     #[serde(default = "default_usage_log_retention_days")]
     pub usage_log_retention_days: u32,
 
+    /// 监控通知配置（用量告警 / 无请求告警 / 群机器人渠道 / 免打扰时段）
+    #[serde(default)]
+    pub monitor: crate::model::monitor::MonitorConfig,
+
     /// 端点特定的配置
     ///
     /// 键为端点名（如 "ide" / "cli"），值为该端点自由定义的参数对象。
@@ -675,6 +679,7 @@ impl Default for Config {
             trace_enabled: default_trace_enabled(),
             trace_retention_days: default_trace_retention_days(),
             usage_log_retention_days: default_usage_log_retention_days(),
+            monitor: crate::model::monitor::MonitorConfig::default(),
             endpoints: HashMap::new(),
             config_path: None,
         }

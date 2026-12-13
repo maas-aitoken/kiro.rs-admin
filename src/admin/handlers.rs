@@ -26,6 +26,7 @@ use super::{
         ProxyCheckUrlRequest, SetAccountThrottleConfigRequest, SetDisabledRequest, SetSessionAffinityConfigRequest, SetCacheMeteringConfigRequest, SetCustomHeadersRequest,
         SetModelApiRetryConfigRequest, SetSelfHealConfigRequest, SetUpstreamTimeoutsConfigRequest,
         SetGlobalProxyRequest, SetLoadBalancingModeRequest, SetLogGovernanceConfigRequest,
+        SetMonitorConfigRequest, TestMonitorNotificationRequest,
         SetPriorityRequest, SetProxyBalancingModeRequest, SetQuotaResetRecoveryConfigRequest,
         SetRetryPolicyRequest,
         SetUpdateConfigRequest, StartIdcLoginRequest, StartSocialLoginRequest, SuccessResponse,
@@ -834,6 +835,37 @@ pub async fn set_log_governance_config(
     Json(payload): Json<SetLogGovernanceConfigRequest>,
 ) -> impl IntoResponse {
     match state.service.set_log_governance_config(payload) {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// GET /api/admin/config/monitor
+/// 获取监控通知配置（webhook 地址脱敏）
+pub async fn get_monitor_config(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(state.service.get_monitor_config())
+}
+
+/// PUT /api/admin/config/monitor
+/// 更新监控通知配置（运行时生效 + 持久化 config.json）
+pub async fn set_monitor_config(
+    State(state): State<AdminState>,
+    Json(payload): Json<SetMonitorConfigRequest>,
+) -> impl IntoResponse {
+    match state.service.set_monitor_config(payload) {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// POST /api/admin/config/monitor/test
+/// 用已保存的配置发送一条测试通知
+pub async fn test_monitor_notification(
+    State(state): State<AdminState>,
+    payload: Option<Json<TestMonitorNotificationRequest>>,
+) -> impl IntoResponse {
+    let payload = payload.map(|Json(p)| p).unwrap_or_default();
+    match state.service.test_monitor_notification(payload).await {
         Ok(response) => Json(response).into_response(),
         Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
     }

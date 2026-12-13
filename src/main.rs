@@ -426,6 +426,11 @@ async fn main() {
                 .service
                 .start_balance_refresher(balance_refresh_interval);
 
+            // 启动无请求监控（监控通知关闭时只是空转）
+            admin_state.service.start_idle_monitor();
+            // 启动无 Claude 模型监控（消费模型列表拉取事件）
+            admin_state.service.start_model_list_monitor();
+
             // 启动代理池健康检查调度器（每 5 分钟一次）
             admin_state
                 .service

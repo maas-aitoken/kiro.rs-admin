@@ -23,11 +23,13 @@ impl std::fmt::Display for UpstreamRateLimitError {
 impl std::error::Error for UpstreamRateLimitError {}
 
 /// 上游在读超时或总超时内没有返回响应（不含连接阶段的超时）。
+///
+/// `source` 为 `None` 表示由网关自己的响应头截止时间触发，没有底层 reqwest 错误。
 #[derive(Debug, thiserror::Error)]
 #[error("upstream response deadline exceeded")]
 pub struct UpstreamTimeoutError {
     #[source]
-    pub source: reqwest::Error,
+    pub source: Option<reqwest::Error>,
 }
 
 /// 上游 5xx 且 `reason = MODEL_TEMPORARILY_UNAVAILABLE`：模型暂时过载。

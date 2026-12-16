@@ -730,6 +730,7 @@ pub struct SetModelApiRetryConfigRequest {
 pub struct UpstreamTimeoutsConfigResponse {
     pub connect_timeout_secs: u64,
     pub read_timeout_secs: u64,
+    pub stream_idle_timeout_secs: u64,
     /// 0 = 不限
     pub total_timeout_secs: u64,
 }
@@ -742,6 +743,8 @@ pub struct SetUpstreamTimeoutsConfigRequest {
     pub connect_timeout_secs: Option<u64>,
     #[serde(default)]
     pub read_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub stream_idle_timeout_secs: Option<u64>,
     #[serde(default)]
     pub total_timeout_secs: Option<u64>,
 }

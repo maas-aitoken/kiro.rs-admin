@@ -228,13 +228,19 @@ pub struct Config {
     #[serde(default = "default_upstream_connect_timeout_secs")]
     pub upstream_connect_timeout_secs: u64,
 
-    /// 等待上游响应头或下一次 body 读取的最长静默时间（秒）。
+    /// 等待上游响应头的最长时间（秒）。超时返回 504。
     #[serde(default = "default_upstream_read_timeout_secs")]
     pub upstream_read_timeout_secs: u64,
 
+    /// 响应头到达后，两次 body 读取之间允许的最长静默时间（秒）。
+    /// Kiro 上游在生成大段工具参数（例如 write 的 `content`）期间不下发任何数据，
+    /// 静默可达数分钟，所以它要比 `upstream_read_timeout_secs` 宽松得多。
+    #[serde(default = "default_upstream_stream_idle_timeout_secs")]
+    pub upstream_stream_idle_timeout_secs: u64,
+
     /// 整个上游请求（含 body）的截止时间（秒）。持续输出的流无法重置它，
     /// 因此它同时限制了单次回复的最长时长。默认 0（不设）：仍在输出的流不会
-    /// 被中途切断，卡死的上游由 `upstream_read_timeout_secs` 切断。
+    /// 被中途切断，卡死的上游由 `upstream_stream_idle_timeout_secs` 切断。
     #[serde(default = "default_upstream_total_timeout_secs")]
     pub upstream_total_timeout_secs: u64,
 
@@ -517,8 +523,12 @@ fn default_upstream_read_timeout_secs() -> u64 {
     120
 }
 
+fn default_upstream_stream_idle_timeout_secs() -> u64 {
+    600
+}
+
 fn default_upstream_total_timeout_secs() -> u64 {
-    // 不设整请求截止时间，静默由读超时（默认 120 秒）负责。
+    // 不设整请求截止时间，静默由流静默超时（默认 600 秒）负责。
     0
 }
 
@@ -631,6 +641,7 @@ impl Default for Config {
             tls_backend: default_tls_backend(),
             upstream_connect_timeout_secs: default_upstream_connect_timeout_secs(),
             upstream_read_timeout_secs: default_upstream_read_timeout_secs(),
+            upstream_stream_idle_timeout_secs: default_upstream_stream_idle_timeout_secs(),
             upstream_total_timeout_secs: default_upstream_total_timeout_secs(),
             count_tokens_api_url: None,
             count_tokens_api_key: None,
@@ -779,6 +790,8 @@ mod tests {
         let config: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(config.upstream_connect_timeout_secs, 15);
         assert_eq!(config.upstream_read_timeout_secs, 120);
+        assert_eq!(config.upstream_stream_idle_timeout_secs, 600);
+        assert_eq!(Config::default().upstream_stream_idle_timeout_secs, 600);
         assert_eq!(Config::default().upstream_connect_timeout_secs, 15);
         assert_eq!(Config::default().upstream_read_timeout_secs, 120);
     }

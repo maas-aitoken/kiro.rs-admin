@@ -384,7 +384,7 @@ impl KiroProvider {
             timeouts.total_secs,
             tls_backend,
             timeouts.connect_secs,
-            timeouts.read_secs,
+            timeouts.body_idle_secs(),
         )
         .expect("创建 HTTP 客户端失败");
         let mut client_cache = ClientCache::new(proxy.clone(), initial_client, CLIENT_CACHE_CAP);
@@ -399,6 +399,14 @@ impl KiroProvider {
             proxy_pool,
             profile_resolution_attempted: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// 等待上游响应头的截止时间。
+    ///
+    /// Client 上的读超时按流静默时间放宽了（见 [`UpstreamTimeouts::body_idle_secs`]），
+    /// 所以「已连上但迟迟不回响应头」要在这里单独限时，否则故障转移会被拖慢。
+    fn header_deadline(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.token_manager.upstream_timeouts().read_secs.max(1))
     }
 
     fn client_for_proxy(&self, proxy: Option<ProxyConfig>) -> anyhow::Result<Client> {
@@ -416,7 +424,7 @@ impl KiroProvider {
             timeouts.total_secs,
             self.tls_backend,
             timeouts.connect_secs,
-            timeouts.read_secs,
+            timeouts.body_idle_secs(),
         )?;
         cache.insert(proxy, client.clone());
         Ok(client)
@@ -549,10 +557,14 @@ impl KiroProvider {
                 tracing::debug!("  header {}: {}", k, v.to_str().unwrap_or("<binary>"));
             }
         }
-        match self.client_for_proxy(proxy)?.execute(request).await {
-            Ok(response) => Ok(response),
-            Err(e) if is_response_timeout(&e) => Err(UpstreamTimeoutError { source: e }.into()),
-            Err(e) => Err(e.into()),
+        let client = self.client_for_proxy(proxy)?;
+        match tokio::time::timeout(self.header_deadline(), client.execute(request)).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(e)) if is_response_timeout(&e) => {
+                Err(UpstreamTimeoutError { source: Some(e) }.into())
+            }
+            Ok(Err(e)) => Err(e.into()),
+            Err(_) => Err(UpstreamTimeoutError { source: None }.into()),
         }
     }
 
@@ -669,7 +681,14 @@ impl KiroProvider {
                 .body(body.clone())
                 .header("content-type", endpoint.content_type());
             let request = endpoint.decorate_mcp(base, &rctx);
-            match request.send().await {
+            let sent = match tokio::time::timeout(self.header_deadline(), request.send()).await {
+                Ok(sent) => sent,
+                Err(_) => {
+                    self.report_proxy_failure(ctx.id, proxy.as_ref());
+                    return Err(UpstreamTimeoutError { source: None }.into());
+                }
+            };
+            match sent {
                 Ok(response) => {
                     let status = response.status();
                     if should_try_next_proxy(status) {
@@ -702,7 +721,7 @@ impl KiroProvider {
                         err
                     );
                     if is_response_timeout(&err) {
-                        return Err(UpstreamTimeoutError { source: err }.into());
+                        return Err(UpstreamTimeoutError { source: Some(err) }.into());
                     }
                     last_error = Some(err.into());
                 }
@@ -1536,7 +1555,7 @@ impl KiroProvider {
                         Some(&e.to_string()),
                         attempt_start,
                     );
-                    return Err(UpstreamTimeoutError { source: e }.into());
+                    return Err(UpstreamTimeoutError { source: Some(e) }.into());
                 }
                 // 其它读取失败沿用原行为：按空 body 继续走状态码分类。
                 Err(_) => String::new(),
@@ -2791,6 +2810,31 @@ mod upstream_connection_tests {
             "应在一个读超时周期内返回，实际耗时 {:?}",
             started.elapsed()
         );
+    }
+
+    /// 响应头到达后，body 的静默只受流静默超时约束：上游攒大段工具参数时
+    /// 静默远超响应头超时，流不能被切断。
+    #[tokio::test]
+    async fn body_silence_longer_than_header_deadline_is_not_cut() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            socket.write_all(b"6\r\n world\r\n0\r\n\r\n").await.unwrap();
+            socket.flush().await.unwrap();
+        });
+
+        // 响应头超时 1 秒，流静默超时取默认 600 秒；body 中途静默 2.5 秒。
+        let provider = provider_for(addr, 1);
+        let result = provider.call_api("{}", None, None).await.unwrap();
+        assert_eq!(result.response.text().await.unwrap(), "hello world");
     }
 
     /// 上游直接拒绝连接属于普通网络错误：保留原有的重试行为，不映射为超时。

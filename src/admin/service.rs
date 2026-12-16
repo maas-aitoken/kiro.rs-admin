@@ -2738,6 +2738,7 @@ impl AdminService {
         UpstreamTimeoutsConfigResponse {
             connect_timeout_secs: t.connect_secs,
             read_timeout_secs: t.read_secs,
+            stream_idle_timeout_secs: t.stream_idle_secs,
             total_timeout_secs: t.total_secs,
         }
     }
@@ -2749,10 +2750,11 @@ impl AdminService {
     ) -> Result<UpstreamTimeoutsConfigResponse, AdminServiceError> {
         if req.connect_timeout_secs.is_none()
             && req.read_timeout_secs.is_none()
+            && req.stream_idle_timeout_secs.is_none()
             && req.total_timeout_secs.is_none()
         {
             return Err(AdminServiceError::InvalidCredential(
-                "至少提供 connectTimeoutSecs、readTimeoutSecs、totalTimeoutSecs 中的一个字段"
+                "至少提供 connectTimeoutSecs、readTimeoutSecs、streamIdleTimeoutSecs、totalTimeoutSecs 中的一个字段"
                     .to_string(),
             ));
         }
@@ -2760,6 +2762,7 @@ impl AdminService {
             .set_upstream_timeouts(
                 req.connect_timeout_secs,
                 req.read_timeout_secs,
+                req.stream_idle_timeout_secs,
                 req.total_timeout_secs,
             )
             .map_err(|e| AdminServiceError::InvalidCredential(e.to_string()))?;

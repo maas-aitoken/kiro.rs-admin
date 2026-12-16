@@ -2724,7 +2724,7 @@ mod tests {
             .await
             .expect_err("silent upstream must time out");
 
-        let err = crate::kiro::error::UpstreamTimeoutError { source };
+        let err = crate::kiro::error::UpstreamTimeoutError { source: Some(source) };
         let resp = map_provider_error(err.into());
         assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
 

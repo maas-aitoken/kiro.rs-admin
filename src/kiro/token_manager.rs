@@ -1504,9 +1504,20 @@ fn rpm_retry_after_secs(entry: &CredentialEntry, now: Instant) -> Option<u64> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UpstreamTimeouts {
     pub connect_secs: u64,
+    /// 等待响应头的截止时间
     pub read_secs: u64,
+    /// 响应头到达后 body 读取的最长静默时间
+    pub stream_idle_secs: u64,
     /// 0 表示不设整体超时
     pub total_secs: u64,
+}
+
+impl UpstreamTimeouts {
+    /// HTTP Client 上的读静默超时：取流静默与响应头超时的较大值。
+    /// 响应头阶段由 provider 另行按 `read_secs` 限时。
+    pub fn body_idle_secs(&self) -> u64 {
+        self.stream_idle_secs.max(self.read_secs)
+    }
 }
 
 /// 自愈与封禁识别配置快照
@@ -1683,6 +1694,7 @@ impl MultiTokenManager {
         let upstream_timeouts = UpstreamTimeouts {
             connect_secs: config.upstream_connect_timeout_secs,
             read_secs: config.upstream_read_timeout_secs,
+            stream_idle_secs: config.upstream_stream_idle_timeout_secs,
             total_secs: config.upstream_total_timeout_secs,
         };
         let quota_reset_recovery_enabled = config.quota_reset_recovery_enabled;
@@ -5262,13 +5274,14 @@ impl MultiTokenManager {
 
     /// 更新上游超时并持久化（Admin API）。`None` 表示不修改。
     ///
-    /// 范围：连接 1..=300 秒，读取 1..=3600 秒，总时长 0（不限）或 10..=86400 秒。
+    /// 范围：连接 1..=300 秒，读取与流静默 1..=3600 秒，总时长 0（不限）或 10..=86400 秒。
     /// 新值只作用于之后新建的 HTTP Client；provider 发现版本号变化后会重建 Client，
     /// 正在进行中的请求不受影响。
     pub fn set_upstream_timeouts(
         &self,
         connect_secs: Option<u64>,
         read_secs: Option<u64>,
+        stream_idle_secs: Option<u64>,
         total_secs: Option<u64>,
     ) -> anyhow::Result<UpstreamTimeouts> {
         if let Some(v) = connect_secs
@@ -5281,6 +5294,11 @@ impl MultiTokenManager {
         {
             anyhow::bail!("readTimeoutSecs 必须在 1..=3600 之间");
         }
+        if let Some(v) = stream_idle_secs
+            && !(1..=3600).contains(&v)
+        {
+            anyhow::bail!("streamIdleTimeoutSecs 必须在 1..=3600 之间");
+        }
         if let Some(v) = total_secs
             && v != 0
             && !(10..=86400).contains(&v)
@@ -5292,6 +5310,7 @@ impl MultiTokenManager {
         let next = UpstreamTimeouts {
             connect_secs: connect_secs.unwrap_or(previous.connect_secs),
             read_secs: read_secs.unwrap_or(previous.read_secs),
+            stream_idle_secs: stream_idle_secs.unwrap_or(previous.stream_idle_secs),
             total_secs: total_secs.unwrap_or(previous.total_secs),
         };
         if next == previous {
@@ -5300,15 +5319,17 @@ impl MultiTokenManager {
         self.persist_config("上游超时配置", |config| {
             config.upstream_connect_timeout_secs = next.connect_secs;
             config.upstream_read_timeout_secs = next.read_secs;
+            config.upstream_stream_idle_timeout_secs = next.stream_idle_secs;
             config.upstream_total_timeout_secs = next.total_secs;
         })?;
         *guard = next;
         self.upstream_timeouts_generation
             .fetch_add(1, Ordering::AcqRel);
         tracing::info!(
-            "上游超时已更新: connect={}s, read={}s, total={}s",
+            "上游超时已更新: connect={}s, read={}s, stream_idle={}s, total={}s",
             next.connect_secs,
             next.read_secs,
+            next.stream_idle_secs,
             next.total_secs
         );
         Ok(next)
@@ -7968,15 +7989,21 @@ mod tests {
     fn upstream_timeouts_validate_and_bump_generation() {
         let manager = manager_with_config(serde_json::json!({}), &[1]);
         let gen0 = manager.upstream_timeouts_generation();
-        assert!(manager.set_upstream_timeouts(Some(0), None, None).is_err());
-        assert!(manager.set_upstream_timeouts(None, Some(3601), None).is_err());
-        assert!(manager.set_upstream_timeouts(None, None, Some(5)).is_err());
+        assert!(manager.set_upstream_timeouts(Some(0), None, None, None).is_err());
+        assert!(manager.set_upstream_timeouts(None, Some(3601), None, None).is_err());
+        assert!(manager.set_upstream_timeouts(None, None, Some(0), None).is_err());
+        assert!(manager.set_upstream_timeouts(None, None, None, Some(5)).is_err());
         assert_eq!(manager.upstream_timeouts_generation(), gen0);
-        let next = manager.set_upstream_timeouts(Some(5), Some(60), Some(0)).unwrap();
-        assert_eq!(next, UpstreamTimeouts { connect_secs: 5, read_secs: 60, total_secs: 0 });
+        let next = manager
+            .set_upstream_timeouts(Some(5), Some(60), Some(900), Some(0))
+            .unwrap();
+        assert_eq!(
+            next,
+            UpstreamTimeouts { connect_secs: 5, read_secs: 60, stream_idle_secs: 900, total_secs: 0 }
+        );
         assert_eq!(manager.upstream_timeouts_generation(), gen0 + 1);
         // 值不变时不递增
-        manager.set_upstream_timeouts(Some(5), None, None).unwrap();
+        manager.set_upstream_timeouts(Some(5), None, None, None).unwrap();
         assert_eq!(manager.upstream_timeouts_generation(), gen0 + 1);
     }
 

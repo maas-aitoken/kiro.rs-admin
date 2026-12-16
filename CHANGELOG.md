@@ -6,6 +6,13 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### 🔧 修复 — 大参数 `tool_use`（如写大文件的 `write`）在 120 秒处断流
+
+- 现象：工具块开始约 120 秒后流以 `upstream_tool_json_error`（`Upstream ended before completing tool_use ... received 35 bytes`）结束，模型重试同一个大文件会以同样方式失败。
+- 原因：Kiro 上游按参数值整段下发工具 JSON，生成大段字符串参数期间不发任何数据；网关把 `upstreamReadTimeoutSecs`（默认 120）同时用作 body 读取的静默超时，于是切断了仍在生成的流。网关发给客户端的 `ping` 与上游读取无关。
+- 修复：拆成两个超时。`upstreamReadTimeoutSecs` 只限制等待响应头（故障转移速度不变）；新增 `upstreamStreamIdleTimeoutSecs`（默认 600，范围 1..=3600）限制响应开始后的读取静默。Admin API `GET` / `PUT /api/admin/config/upstream-timeouts` 新增 `streamIdleTimeoutSecs`，Admin UI「上游超时」同步增加该项。
+- 已有部署无需改配置：升级后默认即 600 秒。
+
 ### ✨ 新功能 — 监控通知（企业微信 / 飞书 / 钉钉群机器人，默认关闭）
 
 - 用量告警：单个账号用量达到 `usageThresholdPercent`（默认 90）时通知。数据来自余额后台刷新，同一账号只通知一次，用量回落后重新生效；同一轮多个账号合并成一条消息。

@@ -39,6 +39,7 @@ export interface ModelApiRetryConfig {
 export interface UpstreamTimeoutsConfig {
   connectTimeoutSecs: number
   readTimeoutSecs: number
+  streamIdleTimeoutSecs: number
   /** 0 = 不限 */
   totalTimeoutSecs: number
 }

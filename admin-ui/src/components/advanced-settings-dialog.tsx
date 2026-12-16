@@ -314,20 +314,23 @@ function TimeoutsSection() {
   const save = useSaver('upstreamTimeoutsConfig', setUpstreamTimeoutsConfig, '上游超时已保存，新连接生效')
   const [connect, setConnect] = useState('')
   const [read, setRead] = useState('')
+  const [streamIdle, setStreamIdle] = useState('')
   const [total, setTotal] = useState('')
 
   useEffect(() => {
     if (!data) return
     setConnect(String(data.connectTimeoutSecs))
     setRead(String(data.readTimeoutSecs))
+    setStreamIdle(String(data.streamIdleTimeoutSecs))
     setTotal(String(data.totalTimeoutSecs))
   }, [data])
 
   return (
-    <Section title="上游超时" desc="只影响之后发起的上游请求，进行中的请求不受影响。总时长为 0 表示不限，持续输出的流不会被切断。">
-      <div className="grid grid-cols-3 gap-3">
+    <Section title="上游超时" desc="只影响之后发起的上游请求，进行中的请求不受影响。响应头超时限制等待上游开始响应的时间；流静默超时限制响应开始后两段数据之间的间隔，上游生成大段工具参数时会长时间不下发数据，不宜调小。总时长为 0 表示不限，持续输出的流不会被切断。">
+      <div className="grid grid-cols-2 gap-3">
         <NumberField label="连接超时" value={connect} onChange={setConnect} min={1} max={300} suffix="秒" />
-        <NumberField label="读取静默超时" value={read} onChange={setRead} min={1} max={3600} suffix="秒" />
+        <NumberField label="响应头超时" value={read} onChange={setRead} min={1} max={3600} suffix="秒" />
+        <NumberField label="流静默超时" value={streamIdle} onChange={setStreamIdle} min={1} max={3600} suffix="秒" />
         <NumberField label="总时长（0 不限）" value={total} onChange={setTotal} min={0} max={86400} suffix="秒" />
       </div>
       <SaveButton
@@ -338,7 +341,8 @@ function TimeoutsSection() {
           if (totalSecs !== 0 && totalSecs < 10) throw new Error('总时长必须为 0 或不少于 10 秒')
           save.mutate({
             connectTimeoutSecs: parseIntField('连接超时', connect, 1, 300),
-            readTimeoutSecs: parseIntField('读取静默超时', read, 1, 3600),
+            readTimeoutSecs: parseIntField('响应头超时', read, 1, 3600),
+            streamIdleTimeoutSecs: parseIntField('流静默超时', streamIdle, 1, 3600),
             totalTimeoutSecs: totalSecs,
           })
         })}

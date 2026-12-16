@@ -5,6 +5,7 @@
   "tlsBackend": "rustls",
   "upstreamConnectTimeoutSecs": 15,
   "upstreamReadTimeoutSecs": 120,
+  "upstreamStreamIdleTimeoutSecs": 600,
   "upstreamTotalTimeoutSecs": 0,
   "accountThrottleFailover": true,
   "accountThrottleCooldownSecs": 1800,

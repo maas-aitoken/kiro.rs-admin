@@ -305,7 +305,8 @@ Admin API 鉴权同样支持：
 | `defaultEndpoint`                 |         `ide` | 凭据未指定 endpoint 时使用的端点                                                           |
 | `tlsBackend`                      |      `rustls` | `rustls` 或 `native-tls`                                                                   |
 | `upstreamConnectTimeoutSecs`      |          `15` | 与上游 API 建立连接的超时秒数，最小按 1 秒处理 |
-| `upstreamReadTimeoutSecs`         |         `120` | 等待上游响应头或下一段数据的最长静默秒数，超时返回 504 |
+| `upstreamReadTimeoutSecs`         |         `120` | 等待上游响应头的最长秒数，超时返回 504 |
+| `upstreamStreamIdleTimeoutSecs`   |         `600` | 响应开始后两段数据之间的最长静默秒数。上游生成大段工具参数时不下发数据，调小会让大文件 `write` 断流 |
 | `upstreamTotalTimeoutSecs`        |           `0` | 单次上游请求的总时长上限；`0` 表示不设，仍在输出的长回复不会被切断 |
 | `proxyUrl`                        |            无 | 全局代理，支持 `http://`、`https://`、`socks5://`                                          |
 | `proxyUsername` / `proxyPassword` |            无 | 全局代理认证                                                                               |

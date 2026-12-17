@@ -236,6 +236,8 @@ pub mod outcome {
     pub const SUCCESS: &str = "success";
     pub const QUOTA_EXHAUSTED: &str = "quota_exhausted";
     pub const ACCOUNT_THROTTLED: &str = "account_throttled";
+    /// 凭据 10 分钟内速率类账号级 429 达到 `rateLimitBreakerHits`，按 `cooldownSecs` 熔断冷却
+    pub const RATE_LIMIT_BREAKER: &str = "rate_limit_breaker";
     /// 上游封禁账号（suspended），凭据已禁用且不参与自愈
     pub const ACCOUNT_SUSPENDED: &str = "account_suspended";
     pub const AUTH_FAILED: &str = "auth_failed";
@@ -905,7 +907,7 @@ impl TraceStore {
             let s = out.entry(cred).or_default();
             match outcome_str.as_str() {
                 "auth_failed" | "account_suspended" => s.auth += cnt,
-                "account_throttled" => s.throttle += cnt,
+                "account_throttled" | "rate_limit_breaker" => s.throttle += cnt,
                 _ => s.other += cnt,
             }
         }

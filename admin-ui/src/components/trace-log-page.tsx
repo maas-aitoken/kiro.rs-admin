@@ -61,6 +61,8 @@ function outcomeStyle(outcome: string): {
       return { label: '本地限流', variant: 'outline' }
     case 'account_throttled':
       return { label: '账号风控', variant: 'warning' }
+    case 'rate_limit_breaker':
+      return { label: '429 熔断', variant: 'warning' }
     case 'auth_failed':
       return { label: '鉴权失败', variant: 'destructive' }
     case 'model_restricted':
@@ -147,6 +149,7 @@ const ERROR_TYPE_OPTIONS = [
   { value: '', label: '全部错误类型' },
   { value: 'quota_exhausted', label: '额度耗尽' },
   { value: 'account_throttled', label: '账号风控' },
+  { value: 'rate_limit_breaker', label: '429 熔断' },
   { value: 'local_rate_limited', label: '本地限流' },
   { value: 'auth_failed', label: '鉴权失败' },
   { value: 'model_restricted', label: '模型无权限' },
@@ -165,6 +168,7 @@ function outcomeTextColor(outcome: string): string {
       return 'text-emerald-600 dark:text-emerald-400'
     case 'quota_exhausted':
     case 'account_throttled':
+    case 'rate_limit_breaker':
     case 'model_restricted':
     case 'stream_interrupted':
       return 'text-amber-600 dark:text-amber-400'

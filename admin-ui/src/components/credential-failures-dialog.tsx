@@ -28,6 +28,8 @@ function outcomeStyle(outcome: string | null): {
       return { label: "本地限流", variant: "outline" }
     case "account_throttled":
       return { label: "账号风控", variant: "warning" };
+    case "rate_limit_breaker":
+      return { label: "429 熔断", variant: "warning" };
     case "auth_failed":
       return { label: "鉴权失败", variant: "destructive" };
     case "model_restricted":

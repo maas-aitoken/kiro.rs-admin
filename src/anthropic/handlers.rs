@@ -383,6 +383,7 @@ fn last_attempt_outcome(tracer: &RequestTracer) -> Option<&'static str> {
     Some(match last.as_str() {
         outcome::QUOTA_EXHAUSTED => outcome::QUOTA_EXHAUSTED,
         outcome::ACCOUNT_THROTTLED => outcome::ACCOUNT_THROTTLED,
+        outcome::RATE_LIMIT_BREAKER => outcome::RATE_LIMIT_BREAKER,
         outcome::AUTH_FAILED => outcome::AUTH_FAILED,
         outcome::MODEL_RESTRICTED => outcome::MODEL_RESTRICTED,
         outcome::TRANSIENT => outcome::TRANSIENT,
@@ -514,6 +515,18 @@ pub(super) fn map_provider_error(err: Error) -> Response {
             Json(ErrorResponse::new(
                 "permission_error",
                 restricted.explanation.clone(),
+            )),
+        )
+            .into_response();
+    }
+
+    if let Some(invalid) = err.downcast_ref::<crate::kiro::error::UpstreamInvalidRequestError>() {
+        tracing::warn!(error = %err, "上游判定请求本身无效（映射为 400，不应重试）");
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse::new(
+                "invalid_request_error",
+                invalid.message.clone(),
             )),
         )
             .into_response();
@@ -2673,6 +2686,22 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["error"]["type"], "permission_error");
         assert_eq!(body["error"]["message"], "Your access to this model is restricted.");
+    }
+
+    #[tokio::test]
+    async fn upstream_invalid_request_maps_to_400_invalid_request_error() {
+        let err = crate::kiro::error::UpstreamInvalidRequestError {
+            message: "Too many images in the request.".to_string(),
+        };
+        let resp = map_provider_error(err.into());
+
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(body["error"]["message"], "Too many images in the request.");
     }
 
     #[tokio::test]

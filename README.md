@@ -318,6 +318,17 @@ Admin API 鉴权同样支持：
 | `accountThrottleMinHits`          |           `1` | 命中窗口内累计多少次账号级 429 才冷却并切换；未达阈值时原号退避重试 |
 | `accountThrottleRetryDelayMs`     |         `800` | 未达阈值时原号重试前的退避毫秒数 |
 | `accountThrottleHitWindowSecs`    |          `60` | 账号级 429 命中计数窗口秒数 |
+| `accountThrottleSkipEndpointFallback` | `false` | 账号级 429 不再用同一凭据沿端点降级链（ide → runtime → codewhisperer → amazonq）重发，直接冷却换号 |
+| `accountThrottleKeepStateOnSuccess` | `false` | 成功不清账号级限流状态：账号级 429 之后的备用端点成功不清冷却、命中计数与失败计数，也不绑定会话；请求发出后同凭据又收到账号级 429 时，这次成功不提前解除冷却；命中计数按 `accountThrottleHitWindowSecs` 自然过期 |
+| `accountRateLimitEscalationEnabled` | `false` | 速率类冷却逐级加长 |
+| `accountRateLimitEscalationWindowSecs` | `1800` | 逐级窗口秒数（1..=86400） |
+| `accountRateLimitCooldownMaxSecs` | `1800` | 逐级冷却上限秒数（1..=86400），小于 `accountRateLimitCooldownSecs` 时按后者 |
+| `accountRateLimitBreakerEnabled` | `false` | 单凭据 10 分钟内速率类 429 达到阈值即按 `accountThrottleCooldownSecs` 熔断冷却 |
+| `accountRateLimitBreakerHits` | `30` | 熔断阈值（1..=10000） |
+| `credentialWarmupEnabled` | `false` | 新凭据预热：`createdAt` 不足预热时长的凭据，有效 RPM = `min(rpmLimit, credentialWarmupRpm)` |
+| `credentialWarmupHours` | `48` | 预热时长（小时，1..=720） |
+| `credentialWarmupRpm` | `20` | 预热期 RPM 上限（1..=100000） |
+| `rejectImageCountExceeded` | `false` | 上游返回 `IMAGE_COUNT_EXCEEDED`（请求图片数超过上限）时直接返回 400，不走降级链、不换号、不计入凭据失败；关闭时按普通 429 处理 |
 | `modelApi429RetryEnabled`         |        `true` | 非账号级 429（如 `INSUFFICIENT_MODEL_CAPACITY`）是否在网关内重试；关闭后直接返回客户端 |
 | `selfHealEnabled`                 |        `true` | 当前请求无可用凭据时，是否恢复因连续失败禁用的凭据 |
 | `selfHealMinIntervalSecs`         |         `300` | 同一凭据两次自愈的最小间隔秒数 |
@@ -904,6 +915,16 @@ credential.proxyUrl -> config.proxyUrl -> direct
 - `turbo` / `fast` / `balanced` / `steady` / `polite` 来自 Kiro-RS-Tool 的策略设计，分别对应从激进到保守的普通 429 冷却、重试次数、退避和是否尊重 `Retry-After`。
 - `custom` 可手动设置普通 429 冷却、每凭据重试次数、退避范围、是否换凭据和是否尊重 `Retry-After`。
 - 账号级 429 风控指上游返回 `USER_REQUEST_RATE_EXCEEDED`、`CREDIT_CONSUMPTION_RATE_EXCEEDED`、`SERVICE_REQUEST_RATE_EXCEEDED`，或 suspicious activity、5-minute credit limit 一类文案；开启 `accountThrottleFailover` 后会把当前凭据临时冷却并切换账号，冷却状态会在 Admin 凭据管理页展示。`accountThrottleMinHits` 大于 1 时，前几次命中只在原凭据上退避重试。
+- 账号级 429 保护：以下开关默认全部关闭，关闭时行为与引入前一致，可逐项打开。ide / runtime / codewhisperer / amazonq 共享账号级限流，旧行为下同一账号的每个请求会先在 ide 吃 429 再沿链重发，备用端点偶尔成功会清掉该账号的限流状态并把会话绑回去。
+  - `accountThrottleSkipEndpointFallback`：账号级 429 不走降级链，直接记命中、冷却、换号。普通 429 / 408 / 5xx / 容量类不受影响。
+  - `accountThrottleKeepStateOnSuccess`：成功不清账号级限流状态。仍走降级链时，备用端点成功只累计成功次数，不清冷却、命中计数与失败计数，也不绑定会话；同账号并发在途的请求在 429 之后成功，不提前解除冷却；命中计数按 `accountThrottleHitWindowSecs` 自然过期，「429、成功」交替时也能累计到 `accountThrottleMinHits`。
+  - `accountRateLimitEscalationEnabled`：上次速率冷却结束后 `accountRateLimitEscalationWindowSecs` 内再次进入速率冷却，第 n 次冷却 `accountRateLimitCooldownSecs × 2^(n-1)` 秒，上限 `accountRateLimitCooldownMaxSecs`；窗口内没有新的速率类 429 则回到第 1 级。冷却期间并发在途请求陆续返回的 429 不加级。
+  - `accountRateLimitBreakerEnabled`：单凭据 10 分钟内速率类 429 达到 `accountRateLimitBreakerHits` 次时按 `accountThrottleCooldownSecs` 冷却，这一跳不再请求备用端点，trace 记为 `rate_limit_breaker`。
+  - 逐级或熔断任一打开时，所有凭据都在冷却时返回的 `Retry-After` 取本凭据冷却时长与作用域内最早恢复时间中的较小者；两者都关时取本凭据冷却时长。
+  - `credentialWarmupEnabled`：`createdAt` 不足 `credentialWarmupHours` 的凭据按 `min(rpmLimit, credentialWarmupRpm)` 限速（`rpmLimit=0` 时按预热 RPM），选号、会话粘性和本地 RPM 429 的 `Retry-After` 都按该值计算。缺少 `createdAt` 的旧凭据不受影响。
+  - `rejectImageCountExceeded`：上游返回 `IMAGE_COUNT_EXCEEDED` 时直接返回 400 `invalid_request_error`，只请求一次上游。关闭时按普通 429 处理：同一凭据沿降级链重发后换号，最后返回 502。
+  - 运行时通过 `GET/PUT /api/admin/config/account-throttle` 查看和部分更新，字段名：`skipEndpointFallback`、`keepThrottleStateOnSuccess`、`rateLimitEscalationEnabled`、`rateLimitEscalationWindowSecs`、`rateLimitCooldownMaxSecs`、`rateLimitBreakerEnabled`、`rateLimitBreakerHits`、`warmupEnabled`、`warmupHours`、`warmupRpm`、`rejectImageCountExceeded`。
+- `GET /api/admin/credentials` 每个凭据返回 `rateLimit429Last10m`（最近 10 分钟速率类账号级 429 次数，始终统计）与 `rateLimitStrikes`（当前逐级次数，逐级关闭时为 0）。
 - 容量类 429（`INSUFFICIENT_MODEL_CAPACITY`）换号无意义，网关在原凭据上退避重试。上游 5xx 且 reason 为 `MODEL_TEMPORARILY_UNAVAILABLE` 时直接返回 503 `overloaded_error`，附带 `Retry-After`（默认 5 秒）。
 - 上游返回账号封禁时，凭据以 `Suspended` 原因禁用并写回凭据文件，不参与自愈，需要在 Admin 中人工启用。
 - 自愈只恢复因连续失败禁用、且匹配当前模型和分组的凭据，受 `selfHealMinIntervalSecs` 和 `selfHealMaxConsecutiveRounds` 约束；凭据调用成功后连续轮数清零。

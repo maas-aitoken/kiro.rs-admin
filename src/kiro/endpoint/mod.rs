@@ -288,6 +288,30 @@ pub fn is_model_temporarily_unavailable(body: &str) -> bool {
             == Some("MODEL_TEMPORARILY_UNAVAILABLE")
 }
 
+/// 响应体是否表示请求里的图片（inline media）数量超过上游上限（`reason = IMAGE_COUNT_EXCEEDED`）。
+///
+/// 上游以 429 返回，但这是请求本身的问题：重试、换端点、换号都不会成功。
+/// 命中时返回上游 `message`（缺失时为空串）。
+pub fn image_count_exceeded_message(body: &str) -> Option<String> {
+    if !body.contains("IMAGE_COUNT_EXCEEDED") {
+        return None;
+    }
+    let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    if json_reason(&value) != Some("IMAGE_COUNT_EXCEEDED") {
+        return None;
+    }
+    let message = value
+        .get("message")
+        .or_else(|| value.pointer("/error/message"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(200)
+        .collect();
+    Some(message)
+}
+
 /// 默认的上游网关超时判断逻辑。
 pub fn default_is_gateway_timeout(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
@@ -436,6 +460,33 @@ mod tests {
         assert_eq!(
             classify_account_throttle("Too many requests, please wait before trying again"),
             rate_limit
+        );
+    }
+
+    #[test]
+    fn image_count_exceeded_is_detected_by_reason_only() {
+        let body = r#"{"message":"too many inline media segments: 102 exceeds limit 100","reason":"IMAGE_COUNT_EXCEEDED"}"#;
+        assert_eq!(
+            image_count_exceeded_message(body).as_deref(),
+            Some("too many inline media segments: 102 exceeds limit 100")
+        );
+        assert_eq!(
+            image_count_exceeded_message(r#"{"error":{"reason":"IMAGE_COUNT_EXCEEDED"}}"#).as_deref(),
+            Some("")
+        );
+        // 不是账号级限流
+        assert_eq!(classify_account_throttle(body), None);
+        // 只在 reason 字段命中；文案里偶然出现该词不算
+        assert_eq!(
+            image_count_exceeded_message(r#"{"message":"IMAGE_COUNT_EXCEEDED","reason":"OTHER"}"#),
+            None
+        );
+        assert_eq!(image_count_exceeded_message("IMAGE_COUNT_EXCEEDED plain text"), None);
+        assert_eq!(
+            image_count_exceeded_message(
+                r#"{"message":"Too many requests, please wait before trying again.","reason":"USER_REQUEST_RATE_EXCEEDED"}"#
+            ),
+            None
         );
     }
 

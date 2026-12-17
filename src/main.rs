@@ -204,6 +204,21 @@ async fn main() {
     } else {
         tracing::info!("账号级风控转移: 关闭（账号级 429 按普通瞬态错误退避重试，不冷却/不换号）");
     }
+    let on_off = |enabled: bool| if enabled { "开" } else { "关" };
+    tracing::info!(
+        "账号级 429 保护（默认全关）: 跳过端点降级={}，成功保留限流状态={}，逐级冷却={}（窗口 {}s，上限 {}s），熔断={}（10 分钟 {} 次），新凭据预热={}（{}h / {} RPM），图片超限返回 400={}",
+        on_off(config.account_throttle_skip_endpoint_fallback),
+        on_off(config.account_throttle_keep_state_on_success),
+        on_off(config.account_rate_limit_escalation_enabled),
+        config.account_rate_limit_escalation_window_secs,
+        config.account_rate_limit_cooldown_max_secs,
+        on_off(config.account_rate_limit_breaker_enabled),
+        config.account_rate_limit_breaker_hits,
+        on_off(config.credential_warmup_enabled),
+        config.credential_warmup_hours,
+        config.credential_warmup_rpm,
+        on_off(config.reject_image_count_exceeded)
+    );
     if config.quota_reset_recovery_enabled {
         tracing::info!("月度额度自动恢复: 开启（QuotaExceeded 凭据到达重置时间且余额恢复后自动启用）");
     }

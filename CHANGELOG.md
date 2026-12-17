@@ -6,6 +6,20 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### ✨ 新功能 — 账号级 429 保护开关（默认全部关闭，升级后行为不变）
+
+- 背景：被 Kiro 限制 Claude（`Your access to this model is restricted`）的账号，限制前 1 小时内 429 中位数 821 次，仍可用的账号中位数为 0；最后一次 429 到被限制中位数 4 分钟。原因是任何 429（含 `USER_REQUEST_RATE_EXCEEDED`）都先用同一凭据沿端点降级链（ide → runtime → codewhisperer → amazonq）重发，而这些端点共享账号级限流；备用端点偶尔成功时 `report_success` 清空该账号的冷却与命中计数并把会话绑回去，下一个请求又从 ide 开始吃 429。
+- 新增 6 个开关，默认全部 `false`，关闭时行为与引入前完全一致，可逐项打开（Admin API `PUT /api/admin/config/account-throttle` 部分更新，写回 `config.json`）：
+  - `skipEndpointFallback`（config.json：`accountThrottleSkipEndpointFallback`）：账号级 429（速率类、风控）不走端点降级链，直接记命中、冷却、换号。普通 429 / 408 / 5xx / 容量类不受影响。
+  - `keepThrottleStateOnSuccess`（`accountThrottleKeepStateOnSuccess`）：成功不清账号级限流状态。账号级 429 之后的备用端点成功不清冷却、命中计数与失败计数，也不绑定会话；请求发出后同账号又收到账号级 429 时（并发在途请求），这次成功不提前解除冷却；命中计数按 `accountThrottleHitWindowSecs` 自然过期。
+  - `rateLimitEscalationEnabled`（`accountRateLimitEscalationEnabled`）：速率类冷却逐级加长。上次速率冷却结束后 `rateLimitEscalationWindowSecs`（默认 1800）内再次进入速率冷却，第 n 次冷却 `rateLimitCooldownSecs × 2^(n-1)` 秒，上限 `rateLimitCooldownMaxSecs`（默认 1800）；窗口内没有新的速率类 429 则回到第 1 级。
+  - `rateLimitBreakerEnabled`（`accountRateLimitBreakerEnabled`）：单凭据 10 分钟内速率类 429 达到 `rateLimitBreakerHits`（默认 30）次时按 `cooldownSecs` 冷却，这一跳不请求备用端点，trace outcome 记 `rate_limit_breaker`（Admin UI 显示「429 熔断」，计入凭据失败统计的风控类）。
+  - 逐级或熔断任一打开时，所有凭据都在冷却时返回的 `Retry-After` 取本凭据冷却时长与作用域内最早恢复时间中的较小者，避免一个长冷却让下游停掉整个号池。
+  - `warmupEnabled`（`credentialWarmupEnabled`）：`createdAt` 不足 `warmupHours`（默认 48）的凭据，有效 RPM = `min(rpmLimit, warmupRpm)`（默认 20；`rpmLimit=0` 时按预热 RPM）。选号、会话粘性和本地 RPM 429 的 `Retry-After` 均按有效 RPM 计算；缺少 `createdAt` 的旧凭据不受影响。
+  - `rejectImageCountExceeded`（同名）：上游返回 `{"reason":"IMAGE_COUNT_EXCEEDED"}`（图片超过 100 张）时直接返回 400 `invalid_request_error`，不走降级链、不换号、不计入凭据失败。关闭时按普通 429 处理：每个凭据试 4 个端点、最多换 4 个凭据（最多 16 次上游请求），最后返回 502。
+- 只增不改的观测项（不受开关影响）：`GET /api/admin/credentials` 新增 `rateLimit429Last10m`（最近 10 分钟速率类账号级 429 次数）、`rateLimitStrikes`（逐级次数，逐级关闭时为 0），`throttledRemainingSecs` / `rateLimitedRemainingMs` 不变；启动日志打印各开关状态。
+- Admin UI「高级设置 → 429 重试」增加 6 个开关和对应参数。
+
 ### 🔧 修复 — 大参数 `tool_use`（如写大文件的 `write`）在 120 秒处断流
 
 - 现象：工具块开始约 120 秒后流以 `upstream_tool_json_error`（`Upstream ended before completing tool_use ... received 35 bytes`）结束，模型重试同一个大文件会以同样方式失败。

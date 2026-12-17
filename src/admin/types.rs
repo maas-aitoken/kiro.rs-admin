@@ -84,6 +84,11 @@ pub struct CredentialStatusItem {
     /// 普通 429 策略冷却剩余毫秒数；冷却中且 `> 0` 才返回
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_limited_remaining_ms: Option<u64>,
+    /// 最近 10 分钟速率类账号级 429 次数（熔断计数）
+    #[serde(rename = "rateLimit429Last10m")]
+    pub rate_limit_429_last_10m: u32,
+    /// 速率类冷却当前的逐级次数（逐级窗口内无新 429 时为 0）
+    pub rate_limit_strikes: u32,
     /// 端点名称（决定该凭据走哪套 Kiro API，已回退到默认端点）
     pub endpoint: String,
     /// 账号所属分组（可属于多个分组）
@@ -633,6 +638,30 @@ pub struct AccountThrottleConfigResponse {
     pub retry_delay_ms: u64,
     /// 命中计数窗口（秒）
     pub hit_window_secs: u64,
+    // ---- 账号级 429 保护：开关默认全部 false，false 时行为与引入前一致 ----
+    /// 账号级 429 不走端点降级链，直接冷却换号
+    pub skip_endpoint_fallback: bool,
+    /// 成功不清账号级限流状态（备用端点成功不清不绑定会话、在途请求成功不解除冷却、命中计数不清零）
+    #[serde(rename = "keepThrottleStateOnSuccess")]
+    pub keep_state_on_success: bool,
+    /// 速率类冷却逐级加长（与熔断任一打开时，Retry-After 取作用域内最早恢复时间）
+    pub rate_limit_escalation_enabled: bool,
+    /// 逐级窗口（秒）
+    pub rate_limit_escalation_window_secs: u64,
+    /// 逐级冷却上限（秒）
+    pub rate_limit_cooldown_max_secs: u64,
+    /// 10 分钟速率类 429 熔断（按 cooldownSecs 冷却）
+    pub rate_limit_breaker_enabled: bool,
+    /// 熔断阈值
+    pub rate_limit_breaker_hits: u32,
+    /// 新凭据预热
+    pub warmup_enabled: bool,
+    /// 预热时长（小时）
+    pub warmup_hours: u64,
+    /// 预热期 RPM 上限
+    pub warmup_rpm: u32,
+    /// 上游 `IMAGE_COUNT_EXCEEDED` 直接返回 400
+    pub reject_image_count_exceeded: bool,
 }
 
 /// 更新账号级风控故障转移配置
@@ -657,6 +686,34 @@ pub struct SetAccountThrottleConfigRequest {
     /// 命中窗口秒数；缺省表示不修改，1..=3600
     #[serde(default)]
     pub hit_window_secs: Option<u64>,
+    // 以下为账号级 429 保护，缺省均表示不修改
+    #[serde(default)]
+    pub skip_endpoint_fallback: Option<bool>,
+    #[serde(default, rename = "keepThrottleStateOnSuccess")]
+    pub keep_state_on_success: Option<bool>,
+    #[serde(default)]
+    pub rate_limit_escalation_enabled: Option<bool>,
+    /// 1..=86400
+    #[serde(default)]
+    pub rate_limit_escalation_window_secs: Option<u64>,
+    /// 1..=86400
+    #[serde(default)]
+    pub rate_limit_cooldown_max_secs: Option<u64>,
+    #[serde(default)]
+    pub rate_limit_breaker_enabled: Option<bool>,
+    /// 1..=10000
+    #[serde(default)]
+    pub rate_limit_breaker_hits: Option<u32>,
+    #[serde(default)]
+    pub warmup_enabled: Option<bool>,
+    /// 1..=720
+    #[serde(default)]
+    pub warmup_hours: Option<u64>,
+    /// 1..=100000
+    #[serde(default)]
+    pub warmup_rpm: Option<u32>,
+    #[serde(default)]
+    pub reject_image_count_exceeded: Option<bool>,
 }
 
 /// 会话粘性路由配置与统计

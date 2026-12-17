@@ -66,6 +66,15 @@ pub struct UpstreamModelAccessRestrictedError {
     pub explanation: String,
 }
 
+/// 上游以非 400 状态码拒绝了请求，但原因在请求本身（如图片数超限），重试和换号都不会成功。
+///
+/// 映射为 400 `invalid_request_error`；`message` 面向客户端。
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("upstream rejected the request as invalid: {message}")]
+pub struct UpstreamInvalidRequestError {
+    pub message: String,
+}
+
 /// 发送失败是否属于「已连上但等不到响应」的超时。
 ///
 /// 连接阶段的超时多半是代理或链路问题，换代理候选或重试仍有意义，不算在内。

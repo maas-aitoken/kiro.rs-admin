@@ -59,6 +59,29 @@ export interface AccountThrottleFullConfig {
   minHits: number
   retryDelayMs: number
   hitWindowSecs: number
+  // 账号级 429 保护：开关默认全部 false，false 时行为与引入前一致
+  /** 账号级 429 不走端点降级链，直接冷却换号 */
+  skipEndpointFallback: boolean
+  /** 成功不清账号级限流状态（备用端点成功、在途请求成功、命中计数） */
+  keepThrottleStateOnSuccess: boolean
+  /** 速率类冷却逐级加长（与熔断任一打开时 Retry-After 取最早恢复时间） */
+  rateLimitEscalationEnabled: boolean
+  /** 逐级窗口（秒） */
+  rateLimitEscalationWindowSecs: number
+  /** 逐级冷却上限（秒） */
+  rateLimitCooldownMaxSecs: number
+  /** 10 分钟速率类 429 熔断 */
+  rateLimitBreakerEnabled: boolean
+  /** 熔断阈值 */
+  rateLimitBreakerHits: number
+  /** 新凭据预热 */
+  warmupEnabled: boolean
+  /** 预热时长（小时） */
+  warmupHours: number
+  /** 预热期 RPM 上限 */
+  warmupRpm: number
+  /** 上游 IMAGE_COUNT_EXCEEDED 直接返回 400 */
+  rejectImageCountExceeded: boolean
 }
 
 export interface CacheMeteringStats {

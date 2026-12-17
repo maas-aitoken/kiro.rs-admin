@@ -182,6 +182,13 @@ pub struct KiroCredentials {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
 
+    /// 自动隔离到 `no_claude` 前的分组快照。
+    ///
+    /// 仅供系统在上游模型列表重新出现 Claude 时恢复原分组；用户手动追加到
+    /// `no_claude` 凭据上的其它分组也会在恢复时保留。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_before_no_claude: Option<Vec<String>>,
+
     /// 账号来源渠道（纯备注）
     ///
     /// 标记该账号的购买来源/渠道，便于运营追踪。不参与调度、导出或筛选。
@@ -1021,6 +1028,7 @@ mod tests {
             kiro_api_key: None,
             endpoint: None,
             groups: vec![],
+            groups_before_no_claude: None,
             source_channel: None,
         };
 
@@ -1265,6 +1273,7 @@ mod tests {
             kiro_api_key: None,
             endpoint: None,
             groups: vec![],
+            groups_before_no_claude: None,
             source_channel: None,
         };
 
@@ -1308,6 +1317,7 @@ mod tests {
             kiro_api_key: None,
             endpoint: None,
             groups: vec![],
+            groups_before_no_claude: None,
             source_channel: None,
         };
 
@@ -1434,6 +1444,7 @@ mod tests {
             kiro_api_key: None,
             endpoint: None,
             groups: vec![],
+            groups_before_no_claude: None,
             source_channel: None,
         };
 

@@ -17,7 +17,7 @@ interface CredentialFailuresDialogProps {
 }
 
 /** 失败分类 → 中文标签 + Badge 颜色 */
-function outcomeStyle(outcome: string | null): {
+function outcomeStyle(outcome: string | null, errorSnippet?: string | null): {
   label: string;
   variant: "destructive" | "warning" | "outline" | "secondary";
 } {
@@ -27,7 +27,12 @@ function outcomeStyle(outcome: string | null): {
     case "local_rate_limited":
       return { label: "本地限流", variant: "outline" }
     case "account_throttled":
-      return { label: "账号风控", variant: "warning" };
+      return {
+        label: isAccountRateLimit(errorSnippet) ? "账号限流" : "账号风控",
+        variant: "warning",
+      };
+    case "account_rate_limited":
+      return { label: "账号限流", variant: "warning" };
     case "rate_limit_breaker":
       return { label: "429 熔断", variant: "warning" };
     case "auth_failed":
@@ -47,6 +52,13 @@ function outcomeStyle(outcome: string | null): {
     default:
       return { label: outcome || "未知", variant: "secondary" };
   }
+}
+
+function isAccountRateLimit(errorSnippet?: string | null): boolean {
+  if (!errorSnippet) return false;
+  return /USER_REQUEST_RATE_EXCEEDED|CREDIT_CONSUMPTION_RATE_EXCEEDED|SERVICE_REQUEST_RATE_EXCEEDED|5-minute credit limit exceeded|Too many requests, please wait before trying again/i.test(
+    errorSnippet,
+  );
 }
 
 function formatTime(ts: string): string {
@@ -118,9 +130,12 @@ function FailureRow({
   rec: TraceRecord;
   attempt: TraceAttempt;
 }) {
-  const style = outcomeStyle(attempt.outcome);
-  // 整条 trace 后续是否成功了（用别的凭据救回）
-  const traceRecovered = rec.finalStatus === "success";
+  const style = outcomeStyle(attempt.outcome, attempt.errorSnippet);
+  // 只有最终成功凭据不同，才是由其它凭据救回；同凭据备用端点成功不应误报。
+  const traceRecovered =
+    rec.finalStatus === "success" &&
+    rec.finalCredentialId > 0 &&
+    rec.finalCredentialId !== attempt.credentialId;
   return (
     <div className="rounded-lg border border-border/50 bg-secondary/30 p-3">
       <div className="flex flex-wrap items-center gap-2 text-[13px]">

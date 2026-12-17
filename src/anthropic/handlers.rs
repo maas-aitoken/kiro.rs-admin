@@ -383,6 +383,7 @@ fn last_attempt_outcome(tracer: &RequestTracer) -> Option<&'static str> {
     Some(match last.as_str() {
         outcome::QUOTA_EXHAUSTED => outcome::QUOTA_EXHAUSTED,
         outcome::ACCOUNT_THROTTLED => outcome::ACCOUNT_THROTTLED,
+        outcome::ACCOUNT_RATE_LIMITED => outcome::ACCOUNT_RATE_LIMITED,
         outcome::RATE_LIMIT_BREAKER => outcome::RATE_LIMIT_BREAKER,
         outcome::AUTH_FAILED => outcome::AUTH_FAILED,
         outcome::MODEL_RESTRICTED => outcome::MODEL_RESTRICTED,

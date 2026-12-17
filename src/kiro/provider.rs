@@ -1795,7 +1795,24 @@ impl KiroProvider {
                 anyhow::bail!("{} API 请求失败: {} {}", api_type, status, body);
             }
 
-            // 多端点降级链（换桶不换号）：在 408/5xx、普通 429、容量类 429 等「换端点可能有用」的
+            // 模型暂时不可用是模型/节点容量问题，换端点或换凭据会放大请求量与等待时间。
+            // 必须在多端点降级链之前快速返回，让客户端按 Retry-After 稍后重试。
+            if is_model_temporarily_unavailable(&body)
+                && let Some(error) = model_unavailable_error
+            {
+                tracing::warn!(
+                    "API 请求失败（上游模型暂时不可用，不换端点、不换凭据，返回 503）: {} {}",
+                    status,
+                    body
+                );
+                Self::emit_attempt(
+                    sink, attempt, ctx.id, endpoint_name, Some(status.as_u16()),
+                    outcome::TRANSIENT, Some(&body), attempt_start,
+                );
+                return Err(error.into());
+            }
+
+            // 多端点降级链（换桶不换号）：在 408/其它 5xx、普通 429、容量类 429 等「换端点可能有用」的
             // 瞬态错误上，用**同一张凭据**沿 fallback_chain() 依次重发（不计 attempt、不退避、不切凭据）。
             // - 链中某桶成功 → 直接返回（trace 记为该桶 success，可见完整降级链路）。
             // - 整条链都失败 → 落回下方按原始（主端点）响应体分类：账号级限流走冷却换号，
@@ -1836,7 +1853,12 @@ impl KiroProvider {
                     if breaker_tripped {
                         outcome::RATE_LIMIT_BREAKER
                     } else if account_throttled.is_some() {
-                        outcome::ACCOUNT_THROTTLED
+                        if throttle_kind == Some(crate::kiro::endpoint::AccountThrottleKind::RateLimit)
+                        {
+                            outcome::ACCOUNT_RATE_LIMITED
+                        } else {
+                            outcome::ACCOUNT_THROTTLED
+                        }
                     } else {
                         outcome::TRANSIENT
                     },
@@ -1933,18 +1955,6 @@ impl KiroProvider {
                             );
                         }
                     }
-                }
-                // 整条降级链都失败。模型暂时不可用：只让本次请求失败并返回 503，
-                // 不重试、不换号，也不做跨请求的模型冷却。
-                if is_model_temporarily_unavailable(&body)
-                    && let Some(error) = model_unavailable_error
-                {
-                    tracing::warn!(
-                        "API 请求失败（上游模型暂时不可用，返回 503）: {} {}",
-                        status,
-                        body
-                    );
-                    return Err(error.into());
                 }
                 // 非账号级 429 的网关内重试已关闭：直接交给客户端退避。
                 if is_429 && account_throttled.is_none() && !self.token_manager.model_api_429_retry_enabled() {
@@ -3307,19 +3317,33 @@ mod rate_limit_classification_tests {
     }
 
     #[tokio::test]
-    async fn model_temporarily_unavailable_returns_typed_503_without_retry() {
-        let (addr, seen) = serve(Arc::new(|_, _| {
+    async fn model_temporarily_unavailable_returns_typed_503_without_retry_or_fallback() {
+        let (addr, seen, routes) = serve_routes(Arc::new(|_, _, _| {
             (500, r#"{"message":"busy","reason":"MODEL_TEMPORARILY_UNAVAILABLE"}"#.into())
         }))
         .await;
-        let provider = provider(addr, priority_config(serde_json::json!({})), &[1, 2]);
+        let provider = provider_with_fallback(
+            addr,
+            priority_config(serde_json::json!({})),
+            &[1, 2],
+        );
+        let sink = RecordingSink::default();
 
-        let error = provider.call_api("{}", None, None).await.err().unwrap();
+        let error = provider
+            .call_api("{}", Some(&sink), None)
+            .await
+            .err()
+            .unwrap();
         let unavailable = error
             .downcast_ref::<UpstreamModelUnavailableError>()
             .expect("应返回类型化的模型不可用错误");
         assert_eq!(unavailable.retry_after(), "5");
         assert_eq!(*seen.lock(), vec![1]);
+        assert_eq!(*routes.lock(), vec![route(1, "/")], "不应请求备用端点");
+        assert_eq!(
+            *sink.attempts.lock(),
+            vec![(1, "local".to_string(), outcome::TRANSIENT.to_string())]
+        );
     }
 
     #[tokio::test]
@@ -3543,7 +3567,7 @@ mod rate_limit_classification_tests {
         assert_eq!(
             *sink.attempts.lock(),
             vec![
-                (1, "local".to_string(), outcome::ACCOUNT_THROTTLED.to_string()),
+                (1, "local".to_string(), outcome::ACCOUNT_RATE_LIMITED.to_string()),
                 (2, "local".to_string(), outcome::SUCCESS.to_string()),
             ]
         );

@@ -1810,6 +1810,7 @@ impl AdminService {
             kiro_api_key: req.kiro_api_key,
             endpoint: req.endpoint,
             groups: req.groups,
+            groups_before_no_claude: None,
             source_channel: req.source_channel,
         };
 

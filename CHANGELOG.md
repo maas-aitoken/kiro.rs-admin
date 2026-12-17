@@ -6,6 +6,13 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### 🔧 修复 — 模型过载放大请求、429 误标风控、`no_claude` 无法恢复
+
+- `MODEL_TEMPORARILY_UNAVAILABLE`（HTTP 5xx）现在在端点降级前直接返回 503 + `Retry-After`，不再用同一凭据依次请求备用端点，避免模型全局过载时放大请求量和客户端等待。
+- `USER_REQUEST_RATE_EXCEEDED` 等速率类账号级 429 的 trace 独立记录为 `account_rate_limited`，管理界面显示「账号限流」；suspicious activity 才显示「账号风控」。
+- 凭据失败详情仅在最终成功凭据 ID 不同时显示「本次请求最终由其他凭据成功」，同一凭据切换备用端点成功不再误报。
+- `ListAvailableModels` 重新出现 Claude 时自动解除 `no_claude` 隔离：新隔离记录恢复原分组并保留期间追加的分组；旧数据移除 `no_claude` 并保留其它分组。
+
 ### ✨ 新功能 — 账号级 429 保护开关（默认全部关闭，升级后行为不变）
 
 - 背景：被 Kiro 限制 Claude（`Your access to this model is restricted`）的账号，限制前 1 小时内 429 中位数 821 次，仍可用的账号中位数为 0；最后一次 429 到被限制中位数 4 分钟。原因是任何 429（含 `USER_REQUEST_RATE_EXCEEDED`）都先用同一凭据沿端点降级链（ide → runtime → codewhisperer → amazonq）重发，而这些端点共享账号级限流；备用端点偶尔成功时 `report_success` 清空该账号的冷却与命中计数并把会话绑回去，下一个请求又从 ide 开始吃 429。

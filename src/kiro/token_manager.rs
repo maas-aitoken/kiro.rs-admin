@@ -2611,7 +2611,9 @@ impl MultiTokenManager {
             sample_model_ids,
         };
         self.model_cache.lock().insert(id, models);
-        if !has_claude {
+        if has_claude {
+            self.restore_no_claude(id);
+        } else {
             self.mark_no_claude(id);
         }
         // 队列满（没有消费者）时丢弃，不影响路由
@@ -2645,6 +2647,8 @@ impl MultiTokenManager {
                         "凭据模型列表不含 Claude 模型，分组改为 {}",
                         NO_CLAUDE_GROUP
                     );
+                    entry.credentials.groups_before_no_claude =
+                        Some(entry.credentials.groups.clone());
                     entry.credentials.groups = vec![NO_CLAUDE_GROUP.to_string()];
                     true
                 }
@@ -2653,6 +2657,49 @@ impl MultiTokenManager {
         };
         if changed && let Err(e) = self.persist_credentials() {
             tracing::warn!(credential_id = id, error = %e, "持久化 no_claude 分组失败");
+        }
+    }
+
+    /// 模型列表重新出现 Claude 时，解除 `no_claude` 隔离并恢复原分组。
+    ///
+    /// 新隔离记录会使用 `groups_before_no_claude` 恢复被覆盖的分组；旧数据没有快照时，
+    /// 删除 `no_claude` 并保留管理员后来追加的其它分组。
+    fn restore_no_claude(&self, id: u64) {
+        let changed = {
+            let mut entries = self.entries.lock();
+            match entries.iter_mut().find(|e| e.id == id) {
+                Some(entry)
+                    if entry.credentials.groups_before_no_claude.is_some()
+                        || entry
+                            .credentials
+                            .groups
+                            .iter()
+                            .any(|g| g == NO_CLAUDE_GROUP) =>
+                {
+                    let mut restored = entry
+                        .credentials
+                        .groups_before_no_claude
+                        .take()
+                        .unwrap_or_default();
+                    for group in &entry.credentials.groups {
+                        if group != NO_CLAUDE_GROUP && !restored.contains(group) {
+                            restored.push(group.clone());
+                        }
+                    }
+                    tracing::info!(
+                        credential_id = id,
+                        restored_groups = ?restored,
+                        "凭据模型列表已恢复 Claude，解除 {} 隔离",
+                        NO_CLAUDE_GROUP
+                    );
+                    entry.credentials.groups = restored;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed && let Err(e) = self.persist_credentials() {
+            tracing::warn!(credential_id = id, error = %e, "持久化 no_claude 恢复分组失败");
         }
     }
 
@@ -9382,6 +9429,32 @@ mod tests {
             manager.snapshot().entries[1].groups,
             vec![NO_CLAUDE_GROUP.to_string(), "aws2".to_string()]
         );
+
+        // Claude 权限恢复：还原隔离前分组，并保留隔离期间人工追加的分组。
+        manager.set_model_cache_for_test(2, &["claude-sonnet-4.5", "glm-5"]);
+        let recovered = manager
+            .snapshot()
+            .entries
+            .into_iter()
+            .find(|e| e.id == 2)
+            .unwrap();
+        assert_eq!(recovered.has_claude_models, Some(true));
+        assert_eq!(recovered.groups, vec!["aws1".to_string(), "aws2".to_string()]);
+    }
+
+    #[test]
+    fn legacy_no_claude_group_is_removed_when_claude_returns() {
+        let manager = manager_with_config(serde_json::json!({}), &[1]);
+        manager.entries.lock()[0].credentials.groups =
+            vec![NO_CLAUDE_GROUP.to_string(), "manual".to_string()];
+        assert!(manager.entries.lock()[0]
+            .credentials
+            .groups_before_no_claude
+            .is_none());
+
+        manager.set_model_cache_for_test(1, &["claude-opus-4.6"]);
+
+        assert_eq!(manager.snapshot().entries[0].groups, vec!["manual".to_string()]);
     }
 
     #[test]

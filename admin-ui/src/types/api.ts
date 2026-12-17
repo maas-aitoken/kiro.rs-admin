@@ -611,7 +611,7 @@ export interface TraceAttempt {
   endpoint: string
   /** 上游 HTTP 状态码；null = 网络层失败 */
   httpStatus: number | null
-  /** success / quota_exhausted / account_throttled / rate_limit_breaker / local_rate_limited / account_suspended / auth_failed / model_restricted / transient / network_error / bad_request / unknown */
+  /** success / quota_exhausted / account_throttled / account_rate_limited / rate_limit_breaker / local_rate_limited / account_suspended / auth_failed / model_restricted / transient / network_error / bad_request / unknown */
   outcome: string
   /** 上游错误体片段（已截断） */
   errorSnippet: string | null

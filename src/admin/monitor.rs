@@ -96,9 +96,14 @@ fn build_request(
     now_ms: i64,
 ) -> (String, serde_json::Value) {
     let secret = channel.secret.as_deref().filter(|s| !s.is_empty());
+    let monitor_name = channel.name.trim();
     match channel.kind {
         NotifyChannelKind::Wecom => {
             let mut content = format!("**{}**", n.title);
+            if !monitor_name.is_empty() {
+                content.push_str("\n监控名称：");
+                content.push_str(monitor_name);
+            }
             for line in &n.lines {
                 content.push('\n');
                 content.push_str(line);
@@ -111,6 +116,10 @@ fn build_request(
         NotifyChannelKind::Dingtalk => {
             // 钉钉 markdown 需要空行才会换行
             let mut text = format!("#### {}", n.title);
+            if !monitor_name.is_empty() {
+                text.push_str("\n\n监控名称：");
+                text.push_str(monitor_name);
+            }
             for line in &n.lines {
                 text.push_str("\n\n");
                 text.push_str(line);
@@ -135,6 +144,10 @@ fn build_request(
         }
         NotifyChannelKind::Feishu => {
             let mut text = n.title.clone();
+            if !monitor_name.is_empty() {
+                text.push_str("\n监控名称：");
+                text.push_str(monitor_name);
+            }
             for line in &n.lines {
                 text.push('\n');
                 text.push_str(line);
@@ -699,7 +712,10 @@ mod tests {
         let (url, body) = build_request(&c, &note(), 1_700_000_000_000);
         assert_eq!(url, "https://qyapi.weixin.qq.com/x?key=k");
         assert_eq!(body["msgtype"], "markdown");
-        assert_eq!(body["markdown"]["content"], "**标题**\n第一行\n第二行");
+        assert_eq!(
+            body["markdown"]["content"],
+            "**标题**\n监控名称：值班群\n第一行\n第二行"
+        );
     }
 
     #[test]
@@ -719,7 +735,10 @@ mod tests {
             )
         );
         assert_eq!(body["markdown"]["title"], "标题");
-        assert_eq!(body["markdown"]["text"], "#### 标题\n\n第一行\n\n第二行");
+        assert_eq!(
+            body["markdown"]["text"],
+            "#### 标题\n\n监控名称：值班群\n\n第一行\n\n第二行"
+        );
 
         let unsigned = channel(NotifyChannelKind::Dingtalk, "https://d.example/send?access_token=t", None);
         let (url, _) = build_request(&unsigned, &note(), 1);
@@ -732,13 +751,69 @@ mod tests {
         let (url, body) = build_request(&c, &note(), 1_700_000_000_999);
         assert_eq!(url, "https://open.feishu.cn/hook/x");
         assert_eq!(body["msg_type"], "text");
-        assert_eq!(body["content"]["text"], "标题\n第一行\n第二行");
+        assert_eq!(
+            body["content"]["text"],
+            "标题\n监控名称：值班群\n第一行\n第二行"
+        );
         assert_eq!(body["timestamp"], "1700000000");
         assert_eq!(body["sign"], feishu_sign("s3", 1_700_000_000));
 
         let unsigned = channel(NotifyChannelKind::Feishu, "https://open.feishu.cn/hook/x", None);
         let (_, body) = build_request(&unsigned, &note(), 1);
         assert!(body.get("sign").is_none());
+    }
+
+    #[test]
+    fn request_omits_monitor_name_when_channel_name_is_blank() {
+        let mut c = channel(
+            NotifyChannelKind::Feishu,
+            "https://open.feishu.cn/hook/x",
+            None,
+        );
+        c.name = "   ".into();
+        let (_, body) = build_request(&c, &note(), 1);
+        assert_eq!(body["content"]["text"], "标题\n第一行\n第二行");
+    }
+
+    #[test]
+    fn all_monitor_alert_requests_include_monitor_name() {
+        let c = channel(NotifyChannelKind::Feishu, "https://open.feishu.cn/hook/x", None);
+
+        let usage = usage_notification(&[sample(1, 95.0)], 90.0);
+        let (_, usage_body) = build_request(&c, &usage, 1);
+        assert!(usage_body["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("监控名称：值班群"));
+
+        let no_claude = no_claude_notification(&[NoClaudeSample {
+            id: 1,
+            email: Some("u1@example.com".into()),
+            model_count: 2,
+            sample_model_ids: vec!["glm-5".into(), "gpt-5.6-sol".into()],
+        }]);
+        let (_, no_claude_body) = build_request(&c, &no_claude, 1);
+        assert!(no_claude_body["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("监控名称：值班群"));
+
+        let alert = idle_notification(IdleEvent::Alert {
+            level_minutes: 5,
+            idle_secs: 300,
+        });
+        let (_, alert_body) = build_request(&c, &alert, 1);
+        assert_eq!(
+            alert_body["content"]["text"],
+            "kiro.rs 无请求告警\n监控名称：值班群\n已连续 5 分钟没有请求日志\n触发阈值：5 分钟"
+        );
+
+        let recovery = idle_notification(IdleEvent::Recovered { idle_secs: 300 });
+        let (_, recovery_body) = build_request(&c, &recovery, 1);
+        assert_eq!(
+            recovery_body["content"]["text"],
+            "kiro.rs 请求已恢复\n监控名称：值班群\n本次无请求持续约 5 分钟"
+        );
     }
 
     #[test]

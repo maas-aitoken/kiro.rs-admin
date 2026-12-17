@@ -916,23 +916,36 @@ export function CredentialCard({
           size="icon"
           variant="ghost"
           className="hidden h-9 w-9 sm:inline-flex"
-          onClick={handleForceRefresh}
+          onClick={
+            credential.refreshFailureCount > 0 &&
+            credential.authMethod !== "api_key"
+              ? () => setShowReloginDialog(true)
+              : handleForceRefresh
+          }
           disabled={
             forceRefresh.isPending ||
-            credential.disabled ||
-            credential.authMethod === "api_key"
+            (credential.refreshFailureCount === 0 &&
+              (credential.disabled || credential.authMethod === "api_key"))
           }
           title={
-            credential.authMethod === "api_key"
-              ? "API Key 无需刷新"
-              : credential.disabled
-                ? "已禁用"
-                : "强制刷新 Token"
+            credential.refreshFailureCount > 0 &&
+            credential.authMethod !== "api_key"
+              ? "Token 刷新失败，重新登录"
+              : credential.authMethod === "api_key"
+                ? "API Key 无需刷新"
+                : credential.disabled
+                  ? "已禁用"
+                  : "强制刷新 Token"
           }
         >
-          <RefreshCw
-            className={`h-4 w-4 ${forceRefresh.isPending ? "animate-spin" : ""}`}
-          />
+          {credential.refreshFailureCount > 0 &&
+          credential.authMethod !== "api_key" ? (
+            <LogIn className="h-4 w-4" />
+          ) : (
+            <RefreshCw
+              className={`h-4 w-4 ${forceRefresh.isPending ? "animate-spin" : ""}`}
+            />
+          )}
         </Button>
         <Button
           size="icon"
@@ -1288,24 +1301,42 @@ export function CredentialCard({
                 size="sm"
                 variant="ghost"
                 className="w-full px-2 min-[420px]:w-auto min-[420px]:px-3"
-                onClick={handleForceRefresh}
+                onClick={
+                  credential.refreshFailureCount > 0 &&
+                  credential.authMethod !== "api_key"
+                    ? () => setShowReloginDialog(true)
+                    : handleForceRefresh
+                }
                 disabled={
                   forceRefresh.isPending ||
-                  credential.disabled ||
-                  credential.authMethod === "api_key"
+                  (credential.refreshFailureCount === 0 &&
+                    (credential.disabled || credential.authMethod === "api_key"))
                 }
                 title={
-                  credential.authMethod === "api_key"
-                    ? "API Key 无需刷新"
-                    : credential.disabled
-                      ? "已禁用"
-                      : "强制刷新 Token"
+                  credential.refreshFailureCount > 0 &&
+                  credential.authMethod !== "api_key"
+                    ? "Token 刷新失败，重新登录"
+                    : credential.authMethod === "api_key"
+                      ? "API Key 无需刷新"
+                      : credential.disabled
+                        ? "已禁用"
+                        : "强制刷新 Token"
                 }
               >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 ${forceRefresh.isPending ? "animate-spin" : ""}`}
-                />
-                <span className="hidden sm:inline">刷新 Token</span>
+                {credential.refreshFailureCount > 0 &&
+                credential.authMethod !== "api_key" ? (
+                  <LogIn className="h-3.5 w-3.5" />
+                ) : (
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${forceRefresh.isPending ? "animate-spin" : ""}`}
+                  />
+                )}
+                <span className="hidden sm:inline">
+                  {credential.refreshFailureCount > 0 &&
+                  credential.authMethod !== "api_key"
+                    ? "重新登录"
+                    : "刷新 Token"}
+                </span>
               </Button>
               <Button
                 size="sm"

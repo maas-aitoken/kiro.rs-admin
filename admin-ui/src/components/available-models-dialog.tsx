@@ -14,6 +14,11 @@ interface AvailableModelsDialogProps {
   onOpenChange: (open: boolean) => void
 }
 
+/** 倍率：整数不带小数，其余最多保留 2 位（1 → "1x"，1.3 → "1.3x"，0.25 → "0.25x"） */
+function formatRate(value: number) {
+  return `${Number(value.toFixed(2))}x`
+}
+
 export function AvailableModelsDialog({
   credentialId,
   open,
@@ -77,11 +82,18 @@ export function AvailableModelsDialog({
                   <span className="font-medium text-sm truncate">
                     {m.modelName || m.modelId}
                   </span>
-                  {m.maxInputTokens != null && (
-                    <Badge variant="secondary" className="shrink-0 tabular-nums">
-                      {formatNumber(m.maxInputTokens)} tokens
-                    </Badge>
-                  )}
+                  <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
+                    {m.rateMultiplier != null && (
+                      <Badge variant="secondary" className="tabular-nums">
+                        {formatRate(m.rateMultiplier)} {m.rateUnit || 'Credit'}
+                      </Badge>
+                    )}
+                    {m.maxInputTokens != null && (
+                      <Badge variant="secondary" className="tabular-nums">
+                        {formatNumber(m.maxInputTokens)} tokens
+                      </Badge>
+                    )}
+                  </div>
                 </div>
                 {m.modelName && m.modelName !== m.modelId && (
                   <div className="mt-0.5 font-mono text-[11px] text-muted-foreground truncate">
@@ -91,6 +103,13 @@ export function AvailableModelsDialog({
                 {m.description && (
                   <div className="mt-1 text-xs text-muted-foreground">
                     {m.description}
+                  </div>
+                )}
+                {(m.supportedEfforts?.length ?? 0) > 0 && (
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    <Badge variant="secondary" title="上游声明支持的 effort 档位">
+                      effort {m.supportedEfforts!.join(' / ')}
+                    </Badge>
                   </div>
                 )}
               </div>

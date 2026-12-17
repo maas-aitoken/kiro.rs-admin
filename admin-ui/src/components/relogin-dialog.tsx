@@ -41,43 +41,19 @@ const POLL_INTERVAL_MS = 2000
 const isRemoteAccess = () =>
   window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1'
 
-function parseCallbackUrl(rawUrl: string): {
-  code?: string
-  state?: string
-  loginOption?: string
-  path: string
-  issuerUrl?: string
-  clientId?: string
-  scopes?: string
-  loginHint?: string
-} | null {
+function isValidCallbackUrl(rawUrl: string): boolean {
   try {
     const url = new URL(rawUrl.trim())
-    const hashParams = new URLSearchParams(url.hash.startsWith('#') ? url.hash.slice(1) : url.hash)
-    const readParam = (...names: string[]) => {
-      for (const name of names) {
-        const value = url.searchParams.get(name) ?? hashParams.get(name)
-        if (value) return value
-      }
-      return null
-    }
-    const code = readParam('code')
-    const state = readParam('state')
-    const issuerUrl = readParam('issuer_url', 'issuerUrl')
-    const clientId = readParam('client_id', 'clientId')
-    if ((!code || !state) && (!issuerUrl || !clientId)) return null
-    return {
-      code: code ?? undefined,
-      state: state ?? undefined,
-      loginOption: readParam('login_option', 'loginOption') ?? '',
-      path: url.pathname,
-      issuerUrl: issuerUrl ?? undefined,
-      clientId: clientId ?? undefined,
-      scopes: readParam('scopes', 'scope') ?? undefined,
-      loginHint: readParam('login_hint', 'loginHint') ?? undefined,
-    }
+    const path = url.pathname
+    if (path !== '/oauth/callback' && path !== '/signin/callback') return false
+    const hasCode = Boolean(url.searchParams.get('code'))
+    const hasOrgDescriptor =
+      Boolean(url.searchParams.get('issuer_url')) ||
+      url.searchParams.get('login_option') === 'external_idp' ||
+      url.searchParams.get('login_option') === 'awsidc'
+    return hasCode || hasOrgDescriptor
   } catch {
-    return null
+    return false
   }
 }
 
@@ -139,9 +115,9 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
   const [nextUrl, setNextUrl] = useState('')
   const [socialSession, setSocialSession] = useState<StartSocialLoginResponse | null>(null)
   const [idcSession, setIdcSession] = useState<StartIdcLoginResponse | null>(null)
-  // IdC 表单
-  const [idcRegion, setIdcRegion] = useState('us-east-1')
-  const [idcStartUrl, setIdcStartUrl] = useState('')
+  // IdC 表单：沿用该凭据上次登录写入的 Region / Start URL
+  const [idcRegion, setIdcRegion] = useState(() => credential.region?.trim() || 'us-east-1')
+  const [idcStartUrl, setIdcStartUrl] = useState(() => credential.startUrl?.trim() || '')
 
   // Manual 字段
   const [manualInput, setManualInput] = useState('')
@@ -240,6 +216,11 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
         const result = await pollSocialRelogin(credential.id, sessionId)
         if (result.status === 'pending') {
           scheduleSocialPoll(sessionId)
+        } else if (result.status === 'redirect') {
+          setNextUrl(result.authorizeUrl)
+          setSocialSession((prev) => (prev ? { ...prev, portalUrl: result.authorizeUrl } : prev))
+          toast.success('已获取组织 SSO 授权链接，请点击打开或复制')
+          scheduleSocialPoll(sessionId)
         } else if (result.status === 'continue') {
           const next = getContinueUrl(result)
           if (!next) {
@@ -268,25 +249,29 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
 
   const handleCompleteSocialManually = async () => {
     if (!socialSession) return
-    const parsed = parseCallbackUrl(callbackUrl)
-    if (!parsed) {
+    const trimmedUrl = callbackUrl.trim()
+    if (!isValidCallbackUrl(trimmedUrl)) {
       toast.error('URL 格式无效，请复制完整的地址栏 URL')
       return
     }
     clearPollTimer()
     setIsCompleting(true)
+    const redirectWindow = window.open('about:blank', '_blank')
     try {
       const result = await completeSocialRelogin(credential.id, socialSession.sessionId, {
-        code: parsed.code,
-        state: parsed.state,
-        loginOption: parsed.loginOption || undefined,
-        path: parsed.path,
-        issuerUrl: parsed.issuerUrl,
-        clientId: parsed.clientId,
-        scopes: parsed.scopes,
-        loginHint: parsed.loginHint,
+        callbackUrl: trimmedUrl,
       })
-      if (result.status === 'continue') {
+      if (result.status === 'redirect') {
+        setSocialSession({ ...socialSession, portalUrl: result.authorizeUrl })
+        setCallbackUrl('')
+        if (redirectWindow) {
+          redirectWindow.location.href = result.authorizeUrl
+        } else {
+          window.open(result.authorizeUrl, '_blank')
+        }
+        toast.info('已打开组织 SSO 授权页，完成登录后请粘贴最终回调 URL')
+      } else if (result.status === 'continue') {
+        redirectWindow?.close()
         const next = getContinueUrl(result)
         if (!next) {
           toast.error('后端返回了二段登录状态，但没有返回链接')
@@ -297,15 +282,18 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
         toast.success('已获取二段登录链接，请点击打开或复制')
         scheduleSocialPoll(socialSession.sessionId)
       } else if (result.status === 'success') {
+        redirectWindow?.close()
         setStep('done')
         invalidate()
         toast.success(`凭据 #${result.credentialId} Token 已更新并启用`)
       } else {
+        redirectWindow?.close()
         toast.error('会话已过期，请重新发起登录')
         setStep('form')
         setSocialSession(null)
       }
     } catch (e) {
+      redirectWindow?.close()
       toast.error('完成登录失败：' + extractErrorMessage(e))
     } finally {
       setIsCompleting(false)
@@ -440,8 +428,8 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
                 className={`flex items-start gap-3 rounded-lg border p-3 text-left transition-colors hover:bg-accent ${authMethod === 'social' || authMethod === 'external_idp' ? 'border-primary bg-accent/50' : ''}`}
               >
                 <div>
-                  <p className="text-sm font-medium">Kiro Hosted / 企业 SSO 登录</p>
-                  <p className="text-xs text-muted-foreground mt-0.5">支持 Google、GitHub 和 Entra ID / Azure AD 二段授权</p>
+                  <p className="text-sm font-medium">Kiro 网页登录（Social / 组织邮箱）</p>
+                  <p className="text-xs text-muted-foreground mt-0.5">通过 Kiro 网页端完成 Google / GitHub 或组织账号（工作邮箱 / Start URL）授权</p>
                 </div>
               </button>
               <button

@@ -651,6 +651,9 @@ pub(crate) fn available_models() -> Vec<Model> {
         model_type: "chat".to_string(),
         context_window: super::converter::get_context_window_size(id),
         max_tokens,
+        rate_multiplier: None,
+        rate_unit: None,
+        supported_efforts: Vec::new(),
     };
 
     let mut models = vec![
@@ -714,6 +717,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-opus-5.5"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-opus-5.5-thinking".to_string(),
@@ -724,6 +730,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-opus-5.5-thinking"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-opus-5-5".to_string(),
@@ -734,6 +743,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-opus-5-5"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-opus-5-5-thinking".to_string(),
@@ -744,6 +756,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-opus-5-5-thinking"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-sonnet-5-5".to_string(),
@@ -754,6 +769,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-sonnet-5-5"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-sonnet-5-5-thinking".to_string(),
@@ -764,6 +782,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-sonnet-5-5-thinking"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-haiku-5-5".to_string(),
@@ -774,6 +795,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-haiku-5-5"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-haiku-5-5-thinking".to_string(),
@@ -784,6 +808,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-haiku-5-5-thinking"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-opus-5".to_string(),
@@ -794,6 +821,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-opus-5"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-opus-5-thinking".to_string(),
@@ -804,6 +834,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-opus-5-thinking"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-sonnet-5".to_string(),
@@ -814,6 +847,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-sonnet-5"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-sonnet-5-thinking".to_string(),
@@ -824,6 +860,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-sonnet-5-thinking"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-opus-4-8".to_string(),
@@ -834,6 +873,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-opus-4-8"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-opus-4-8-thinking".to_string(),
@@ -844,6 +886,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-opus-4-8-thinking"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-opus-4-7".to_string(),
@@ -854,6 +899,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-opus-4-7"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-opus-4-7-thinking".to_string(),
@@ -864,6 +912,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-opus-4-7-thinking"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-opus-4-6".to_string(),
@@ -874,6 +925,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-opus-4-6"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-opus-4-6-thinking".to_string(),
@@ -884,6 +938,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-opus-4-6-thinking"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-sonnet-4-6".to_string(),
@@ -894,6 +951,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-sonnet-4-6"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-sonnet-4-6-thinking".to_string(),
@@ -904,6 +964,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-sonnet-4-6-thinking"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-opus-4-5-20251101".to_string(),
@@ -914,6 +977,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-opus-4-5-20251101"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-opus-4-5-20251101-thinking".to_string(),
@@ -924,6 +990,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-opus-4-5-20251101-thinking"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-sonnet-4-5-20250929".to_string(),
@@ -934,6 +1003,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-sonnet-4-5-20250929"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-sonnet-4-5-20250929-thinking".to_string(),
@@ -944,6 +1016,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-sonnet-4-5-20250929-thinking"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-haiku-4-5-20251001".to_string(),
@@ -954,6 +1029,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-haiku-4-5-20251001"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
         Model {
             id: "claude-haiku-4-5-20251001-thinking".to_string(),
@@ -964,6 +1042,9 @@ pub(crate) fn available_models() -> Vec<Model> {
             model_type: "chat".to_string(),
             context_window: super::converter::get_context_window_size("claude-haiku-4-5-20251001-thinking"),
             max_tokens: 64000,
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         },
     ];
 

@@ -35,6 +35,12 @@ pub struct CredentialStatusItem {
     /// 凭据创建时间（RFC3339）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    /// SSO / Auth Region。重新登录时回填 AWS Region。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// SSO Start URL。重新登录时回填。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_url: Option<String>,
     /// 当前在途请求数
     pub in_flight: u32,
     /// 当前滑动窗口内已用请求条数
@@ -496,6 +502,15 @@ pub struct AvailableModelItem {
     /// 最大输入 Token 数
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_input_tokens: Option<i64>,
+    /// 计费倍率（上游 `rateMultiplier`）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_multiplier: Option<f64>,
+    /// 计费单位（上游 `rateUnit`，如 "Credit"）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_unit: Option<String>,
+    /// 上游声明可用的 effort 档位；未声明时省略
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub supported_efforts: Vec<String>,
 }
 
 /// 凭据响应测试请求
@@ -1445,11 +1460,18 @@ pub enum PollIdcLoginResponse {
     #[serde(rename = "pending")]
     Pending,
     #[serde(rename = "continue")]
+    #[allow(dead_code)]
     Continue { next_url: String },
     #[serde(rename = "success")]
     Success { credential_id: u64 },
     #[serde(rename = "expired")]
     Expired,
+    /// 远程手动完成场景：Organization 第一段回调解析完成后，需要用户继续打开 IdP 授权页
+    #[serde(rename = "redirect")]
+    Redirect {
+        #[serde(rename = "authorizeUrl")]
+        authorize_url: String,
+    },
 }
 
 // ============ Social 登录（Portal PKCE OAuth） ============
@@ -1488,30 +1510,21 @@ pub struct StartSocialLoginResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompleteSocialLoginRequest {
-    /// OAuth 授权码（从回调 URL 的 code 参数提取）
+    /// 原始回调 URL（推荐，同时支持 Social 与 Organization 两段式回调）
+    #[serde(default)]
+    pub callback_url: Option<String>,
+    /// OAuth 授权码（旧客户端兼容字段，从回调 URL 的 code 参数提取）
     #[serde(default)]
     pub code: Option<String>,
-    /// OAuth state（从回调 URL 的 state 参数提取，用于 CSRF 校验）
+    /// OAuth state（旧客户端兼容字段，从回调 URL 的 state 参数提取，用于 CSRF 校验）
     #[serde(default)]
     pub state: Option<String>,
-    /// 登录选项（从回调 URL 的 login_option 参数提取，可为空）
+    /// 登录选项（旧客户端兼容字段，从回调 URL 的 login_option 参数提取，可为空）
     #[serde(default)]
     pub login_option: String,
     /// 回调 URL 的路径（如 /oauth/callback）
     #[serde(default = "default_oauth_path")]
     pub path: String,
-    /// 企业 SSO 中间链接携带的 issuer_url。
-    #[serde(default)]
-    pub issuer_url: Option<String>,
-    /// 企业 SSO 中间链接携带的 client_id。
-    #[serde(default)]
-    pub client_id: Option<String>,
-    /// 企业 SSO 中间链接携带的 scopes。
-    #[serde(default)]
-    pub scopes: Option<String>,
-    /// 企业 SSO 中间链接携带的 login_hint。
-    #[serde(default)]
-    pub login_hint: Option<String>,
 }
 
 fn default_oauth_path() -> String {

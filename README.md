@@ -506,6 +506,7 @@ Admin UI 的批量导入和 Account Manager 导入已经合并为同一个入口
 - 上游返回的 Claude 模型会把带点的版本号转成短横线形式，如 `claude-opus-5.5` → `claude-opus-5-5`，并补充对应 `-thinking` 变体；请求时会自动映射回上游 ID
 - 下方内置列表中的别名仅在其映射目标出现在上游列表时保留
 - 上游查询失败时沿用上次缓存；从未成功时回退到下方内置列表
+- 每个模型条目除 `context_window`、`max_tokens` 外，还会带上上游声明的计费与推理信息（上游未提供时字段省略）：`rate_multiplier`（计费倍率）、`rate_unit`（计费单位，如 `Credit`）、`supported_efforts`（可用的 `output_config.effort` 档位）。Admin 的可用模型接口对应字段为 `rateMultiplier`、`rateUnit`、`supportedEfforts`
 
 真实可用性仍取决于上游账号订阅；Admin 的“凭据模型”会实时调用 Kiro `ListAvailableModels` 查询单个凭据实际可用模型列表，响应测试也可以直接使用这份列表。
 

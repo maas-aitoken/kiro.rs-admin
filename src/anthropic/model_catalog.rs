@@ -200,6 +200,9 @@ pub(crate) fn merge_models(upstream: &[UpstreamModel], static_models: Vec<Model>
                 .filter(|limit| *limit > 0)
                 .unwrap_or_else(|| super::converter::get_context_window_size(&up.model_id)),
             max_tokens: base.map(|m| m.max_tokens).unwrap_or(DEFAULT_MAX_TOKENS),
+            rate_multiplier: up.rate_multiplier,
+            rate_unit: up.rate_unit.clone(),
+            supported_efforts: up.supported_efforts(),
         };
         if up.model_id.to_ascii_lowercase().starts_with("claude-")
             && !up.model_id.ends_with("-thinking")
@@ -251,6 +254,9 @@ mod tests {
             model_name: name.map(str::to_string),
             description: None,
             token_limits: None,
+            rate_multiplier: None,
+            rate_unit: None,
+            additional_model_request_fields_schema: None,
         }
     }
 

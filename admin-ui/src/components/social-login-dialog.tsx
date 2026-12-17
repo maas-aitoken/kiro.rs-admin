@@ -30,44 +30,20 @@ const POLL_INTERVAL_MS = 2000
 const isRemoteAccess = () =>
   window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1'
 
-// 从回调 URL 字符串中提取 OAuth 参数
-function parseCallbackUrl(rawUrl: string): {
-  code?: string
-  state?: string
-  loginOption?: string
-  path: string
-  issuerUrl?: string
-  clientId?: string
-  scopes?: string
-  loginHint?: string
-} | null {
+// 校验粘贴的回调 URL 基本格式（支持 Social 回调与 Organization 两段式回调）
+function isValidCallbackUrl(rawUrl: string): boolean {
   try {
     const url = new URL(rawUrl.trim())
-    const hashParams = new URLSearchParams(url.hash.startsWith('#') ? url.hash.slice(1) : url.hash)
-    const readParam = (...names: string[]) => {
-      for (const name of names) {
-        const value = url.searchParams.get(name) ?? hashParams.get(name)
-        if (value) return value
-      }
-      return null
-    }
-    const code = readParam('code')
-    const state = readParam('state')
-    const issuerUrl = readParam('issuer_url', 'issuerUrl')
-    const clientId = readParam('client_id', 'clientId')
-    if ((!code || !state) && (!issuerUrl || !clientId)) return null
-    return {
-      code: code ?? undefined,
-      state: state ?? undefined,
-      loginOption: readParam('login_option', 'loginOption') ?? '',
-      path: url.pathname,
-      issuerUrl: issuerUrl ?? undefined,
-      clientId: clientId ?? undefined,
-      scopes: readParam('scopes', 'scope') ?? undefined,
-      loginHint: readParam('login_hint', 'loginHint') ?? undefined,
-    }
+    const path = url.pathname
+    if (path !== '/oauth/callback' && path !== '/signin/callback') return false
+    const hasCode = Boolean(url.searchParams.get('code'))
+    const hasOrgDescriptor =
+      Boolean(url.searchParams.get('issuer_url')) ||
+      url.searchParams.get('login_option') === 'external_idp' ||
+      url.searchParams.get('login_option') === 'awsidc'
+    return hasCode || hasOrgDescriptor
   } catch {
-    return null
+    return false
   }
 }
 
@@ -216,6 +192,12 @@ export function SocialLoginDialog({ open, onOpenChange, onSuccess }: SocialLogin
           setCopyState('idle')
           toast.success('已获取二段登录链接，请点击打开或复制')
           schedulePoll(sessionId)
+        } else if (result.status === 'redirect') {
+          setNextUrl(result.authorizeUrl)
+          setSession((prev) => (prev ? { ...prev, portalUrl: result.authorizeUrl } : prev))
+          setCopyState('idle')
+          toast.info('已解析组织 SSO 授权链接，请点击打开或复制，完成后粘贴最终回调 URL')
+          schedulePoll(sessionId)
         } else if (result.status === 'success') {
           setCredentialId(result.credentialId)
           setStep('done')
@@ -235,25 +217,33 @@ export function SocialLoginDialog({ open, onOpenChange, onSuccess }: SocialLogin
 
   const handleCompleteManually = async () => {
     if (!session) return
-    const parsed = parseCallbackUrl(callbackUrl)
-    if (!parsed) {
+    const trimmedUrl = callbackUrl.trim()
+    if (!isValidCallbackUrl(trimmedUrl)) {
       toast.error('URL 格式无效，请复制完整的地址栏 URL')
       return
     }
     clearPollTimer()
     setIsCompleting(true)
+    const redirectWindow = incognito ? null : window.open('about:blank', '_blank')
     try {
       const result = await completeSocialLogin(session.sessionId, {
-        code: parsed.code,
-        state: parsed.state,
-        loginOption: parsed.loginOption || undefined,
-        path: parsed.path,
-        issuerUrl: parsed.issuerUrl,
-        clientId: parsed.clientId,
-        scopes: parsed.scopes,
-        loginHint: parsed.loginHint,
+        callbackUrl: trimmedUrl,
       })
-      if (result.status === 'continue') {
+      if (result.status === 'redirect') {
+        setSession({ ...session, portalUrl: result.authorizeUrl })
+        setCallbackUrl('')
+        if (incognito) {
+          await handleCopyLink(result.authorizeUrl)
+          toast.info('已解析组织 SSO 授权链接并复制，请在无痕窗口打开完成第二段授权后粘贴回调 URL')
+        } else if (redirectWindow) {
+          redirectWindow.location.href = result.authorizeUrl
+          toast.info('已打开组织 SSO 授权页，完成登录后请粘贴最终回调 URL')
+        } else {
+          window.open(result.authorizeUrl, '_blank')
+          toast.info('已打开组织 SSO 授权页，完成登录后请粘贴最终回调 URL')
+        }
+        schedulePoll(session.sessionId)
+      } else if (result.status === 'continue') {
         const next = getContinueUrl(result)
         if (!next) {
           toast.error('后端返回了二段登录状态，但没有返回链接')
@@ -265,16 +255,19 @@ export function SocialLoginDialog({ open, onOpenChange, onSuccess }: SocialLogin
         toast.success('已获取二段登录链接，请点击打开或复制')
         schedulePoll(session.sessionId)
       } else if (result.status === 'success') {
+        redirectWindow?.close()
         setCredentialId(result.credentialId)
         setStep('done')
         onSuccess()
         toast.success(`登录成功，已添加凭据 #${result.credentialId}`)
       } else {
+        redirectWindow?.close()
         toast.error('会话已过期，请重新发起登录')
         setStep('form')
         setSession(null)
       }
     } catch (e) {
+      redirectWindow?.close()
       toast.error('完成登录失败：' + extractErrorMessage(e))
     } finally {
       setIsCompleting(false)
@@ -285,9 +278,9 @@ export function SocialLoginDialog({ open, onOpenChange, onSuccess }: SocialLogin
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>Kiro Hosted 登录（Google / GitHub / 企业 SSO）</DialogTitle>
+          <DialogTitle>Kiro 账号登录（Social / 组织邮箱）</DialogTitle>
           <DialogDescription>
-            通过 Kiro 网页端完成账号登录；企业账号会进入 Entra ID / Azure AD 二段授权。
+            通过 Kiro 网页端完成 Google / GitHub 或组织账号（工作邮箱 / Start URL）登录，无需手动导出 refreshToken。
           </DialogDescription>
         </DialogHeader>
 

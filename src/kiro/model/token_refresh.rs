@@ -63,6 +63,19 @@ pub struct ExternalIdpRefreshResponse {
     pub error_description: Option<String>,
 }
 
+/// 企业 SSO 授权码换取 Token 响应体（标准 OAuth2，snake_case）
+///
+/// 用于 Portal Organization（external_idp）第二段授权码交换；`access_token` 必填，
+/// 缺失时直接反序列化失败（区别于刷新路径的可容错解析）。
+#[derive(Debug, Deserialize)]
+pub struct ExternalIdpTokenResponse {
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub expires_in: Option<i64>,
+}
+
 // ============ AWS SSO OIDC 设备授权流程 ============
 
 /// 注册 OIDC 客户端请求体
@@ -74,6 +87,8 @@ pub struct RegisterClientRequest {
     pub scopes: Vec<String>,
     pub grant_types: Vec<String>,
     pub issuer_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect_uris: Option<Vec<String>>,
 }
 
 /// 注册 OIDC 客户端响应体
@@ -82,6 +97,10 @@ pub struct RegisterClientRequest {
 pub struct RegisterClientResponse {
     pub client_id: String,
     pub client_secret: String,
+    #[serde(default)]
+    pub authorization_endpoint: Option<String>,
+    #[serde(default)]
+    pub token_endpoint: Option<String>,
     // 上游字段，仅用于完整反序列化记录；当前流程不依赖具体值
     #[allow(dead_code)]
     pub client_id_issued_at: Option<i64>,
@@ -119,6 +138,18 @@ pub struct CreateTokenRequest {
     pub client_secret: String,
     pub grant_type: String,
     pub device_code: String,
+}
+
+/// 授权码换取 Token 请求体（AWS SSO OIDC authorization_code + PKCE）
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthCodeTokenRequest {
+    pub client_id: String,
+    pub client_secret: String,
+    pub grant_type: String,
+    pub code: String,
+    pub redirect_uri: String,
+    pub code_verifier: String,
 }
 
 /// 轮询 Token 响应体

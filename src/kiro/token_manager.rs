@@ -1104,6 +1104,32 @@ struct StatsEntry {
 // Admin API 公开结构
 // ============================================================================
 
+/// 企业 SSO (external_idp) 重新登录完成后要整体替换的凭据字段
+pub struct ExternalIdpReloginCredentials {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_at: Option<String>,
+    pub client_id: String,
+    pub token_endpoint: String,
+    pub issuer_url: String,
+    pub scopes: Option<String>,
+    pub region: Option<String>,
+    pub email: Option<String>,
+    pub provider: String,
+}
+
+/// AWS IdC (Portal awsidc) 重新登录完成后要整体替换的凭据字段
+pub struct IdcReloginCredentials {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_at: Option<String>,
+    pub client_id: String,
+    pub client_secret: String,
+    pub region: String,
+    pub start_url: String,
+    pub provider: String,
+}
+
 /// 凭据条目快照（用于 Admin API 读取）
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1187,6 +1213,12 @@ pub struct CredentialEntrySnapshot {
     /// 模型列表是否含 Claude 模型（尚未拉取过模型列表时为 None）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_claude_models: Option<bool>,
+    /// SSO / Auth Region（`auth_region` 优先，否则 `region`）。重新登录表单用来回填。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// SSO Start URL。重新登录表单用来回填。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_url: Option<String>,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -2728,6 +2760,9 @@ impl MultiTokenManager {
                     model_name: None,
                     description: None,
                     token_limits: None,
+                    rate_multiplier: None,
+                    rate_unit: None,
+                    additional_model_request_fields_schema: None,
                 })
                 .collect(),
         };
@@ -2737,6 +2772,38 @@ impl MultiTokenManager {
     /// 记录「该凭据成功服务了该会话」，供下一轮粘性命中。
     pub fn bind_session(&self, session: &str, credential_id: u64) {
         self.session_affinity.bind(session, credential_id);
+    }
+
+    /// 记录一次已经返回给调用方的刷新失败，不吞掉原始错误。
+    ///
+    /// 模型列表、余额等管理路径会把错误继续往上抛；这里只负责让失败次数出现在凭据状态里，
+    /// 管理页据此把操作引导到重新登录。限流不计数。
+    fn note_refresh_failure(&self, id: u64, error: &anyhow::Error) {
+        if error.downcast_ref::<UpstreamRateLimitError>().is_some() {
+            return;
+        }
+        if error.downcast_ref::<RefreshTokenInvalidError>().is_some() {
+            if !self.try_reload_credential_from_file(id) {
+                self.report_refresh_token_invalid(id);
+            }
+            return;
+        }
+        self.report_refresh_failure(id);
+    }
+
+    async fn refresh_or_note(
+        &self,
+        id: u64,
+        credentials: &KiroCredentials,
+        proxy: Option<&ProxyConfig>,
+    ) -> anyhow::Result<KiroCredentials> {
+        match refresh_token(credentials, &self.config, proxy).await {
+            Ok(credentials) => Ok(credentials),
+            Err(error) => {
+                self.note_refresh_failure(id, &error);
+                Err(error)
+            }
+        }
     }
 
     /// 计入一次粘性判定结果（命中率统计）
@@ -3121,8 +3188,9 @@ impl MultiTokenManager {
                 // 确实需要刷新
                 let global_proxy = self.proxy.lock().clone();
                 let effective_proxy = current_creds.effective_proxy(global_proxy.as_ref());
-                let new_creds =
-                    refresh_token(&current_creds, &self.config, effective_proxy.as_ref()).await?;
+                let new_creds = self
+                    .refresh_or_note(id, &current_creds, effective_proxy.as_ref())
+                    .await?;
 
                 if is_token_expired(&new_creds) {
                     anyhow::bail!("刷新后的 Token 仍然无效或已过期");
@@ -3950,6 +4018,15 @@ impl MultiTokenManager {
                     groups: e.credentials.groups.clone(),
                     source_channel: e.credentials.source_channel.clone(),
                     has_claude_models: self.model_cache.lock().has_claude(e.id),
+                    region: [e.credentials.auth_region.clone(), e.credentials.region.clone()]
+                        .into_iter()
+                        .flatten()
+                        .find(|value| !value.trim().is_empty()),
+                    start_url: e
+                        .credentials
+                        .start_url
+                        .clone()
+                        .filter(|value| !value.trim().is_empty()),
                 })
                 .collect(),
             current_id,
@@ -4658,9 +4735,9 @@ impl MultiTokenManager {
                 if is_token_expired(&current_creds) || is_token_expiring_soon(&current_creds) {
                     let global_proxy = self.proxy.lock().clone();
                     let effective_proxy = current_creds.effective_proxy(global_proxy.as_ref());
-                    let new_creds =
-                        refresh_token(&current_creds, &self.config, effective_proxy.as_ref())
-                            .await?;
+                    let new_creds = self
+                        .refresh_or_note(id, &current_creds, effective_proxy.as_ref())
+                        .await?;
                     {
                         let mut entries = self.entries.lock();
                         if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
@@ -4798,8 +4875,9 @@ impl MultiTokenManager {
             if is_token_expired(&current_creds) || is_token_expiring_soon(&current_creds) {
                 let global_proxy = self.proxy.lock().clone();
                 let effective_proxy = current_creds.effective_proxy(global_proxy.as_ref());
-                let new_creds =
-                    refresh_token(&current_creds, &self.config, effective_proxy.as_ref()).await?;
+                let new_creds = self
+                    .refresh_or_note(id, &current_creds, effective_proxy.as_ref())
+                    .await?;
                 {
                     let mut entries = self.entries.lock();
                     if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
@@ -4904,9 +4982,9 @@ impl MultiTokenManager {
                 if is_token_expired(&current_creds) || is_token_expiring_soon(&current_creds) {
                     let global_proxy = self.proxy.lock().clone();
                     let effective_proxy = current_creds.effective_proxy(global_proxy.as_ref());
-                    let new_creds =
-                        refresh_token(&current_creds, &self.config, effective_proxy.as_ref())
-                            .await?;
+                    let new_creds = self
+                        .refresh_or_note(id, &current_creds, effective_proxy.as_ref())
+                        .await?;
                     {
                         let mut entries = self.entries.lock();
                         if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
@@ -5419,49 +5497,37 @@ impl MultiTokenManager {
         Ok(())
     }
 
-    /// 更新 external_idp 重新登录拿到的 token 和刷新元数据。
-    ///
-    /// # 前置条件
-    /// - 凭据必须已禁用（disabled = true），与 [`update_refresh_token`] 保持一致。
-    pub fn update_external_idp_relogin(
+    /// Replaces an existing account with the complete credential set from one external IdP login.
+    pub async fn replace_external_idp_relogin_credentials(
         &self,
         id: u64,
-        new_refresh_token: String,
-        new_access_token: Option<String>,
-        new_expires_at: Option<String>,
-        client_id: String,
-        token_endpoint: String,
-        issuer_url: String,
-        scopes: String,
+        update: ExternalIdpReloginCredentials,
     ) -> anyhow::Result<()> {
+        let tmp_creds = KiroCredentials {
+            refresh_token: Some(update.refresh_token.clone()),
+            ..Default::default()
+        };
+        validate_refresh_token(&tmp_creds)?;
+
+        if update.access_token.is_empty()
+            || update.client_id.is_empty()
+            || update.token_endpoint.is_empty()
         {
+            anyhow::bail!("企业 SSO (external_idp) 重新登录返回的凭据不完整");
+        }
+
+        crate::kiro::model::credentials::validate_external_idp_endpoint(&update.token_endpoint)
+            .map_err(|e| anyhow::anyhow!("External IdP tokenEndpoint 被拒绝: {}", e))?;
+
+        {
+            let _guard = self.refresh_lock.lock().await;
             let mut entries = self.entries.lock();
             let idx = entries
                 .iter()
-                .position(|e| e.id == id)
+                .position(|entry| entry.id == id)
                 .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
 
-            if !entries[idx].disabled {
-                anyhow::bail!(
-                    "只能为已禁用的凭据更新 external_idp Token（请先禁用凭据 #{}）",
-                    id
-                );
-            }
-
-            let tmp_creds = KiroCredentials {
-                refresh_token: Some(new_refresh_token.clone()),
-                auth_method: Some("external_idp".to_string()),
-                provider: Some("AzureAD".to_string()),
-                client_id: Some(client_id.clone()),
-                client_secret: None,
-                token_endpoint: Some(token_endpoint.clone()),
-                issuer_url: Some(issuer_url.clone()),
-                scopes: Some(scopes.clone()),
-                ..entries[idx].credentials.clone()
-            };
-            validate_refresh_token(&tmp_creds)?;
-
-            let new_hash = sha256_hex(&new_refresh_token);
+            let new_hash = sha256_hex(&update.refresh_token);
             let duplicate = entries.iter().enumerate().any(|(i, e)| {
                 i != idx
                     && e.credentials
@@ -5475,20 +5541,112 @@ impl MultiTokenManager {
             }
 
             let entry = &mut entries[idx];
-            entry.credentials.refresh_token = Some(new_refresh_token);
-            entry.credentials.access_token = new_access_token;
-            entry.credentials.expires_at = new_expires_at;
+            entry.credentials.access_token = Some(update.access_token);
+            entry.credentials.refresh_token = Some(update.refresh_token);
+            entry.credentials.expires_at = update.expires_at;
             entry.credentials.auth_method = Some("external_idp".to_string());
-            entry.credentials.provider = Some("AzureAD".to_string());
-            entry.credentials.client_id = Some(client_id);
+            entry.credentials.provider = Some(update.provider);
+            entry.credentials.client_id = Some(update.client_id);
             entry.credentials.client_secret = None;
-            entry.credentials.token_endpoint = Some(token_endpoint);
-            entry.credentials.issuer_url = Some(issuer_url);
-            entry.credentials.scopes = Some(scopes);
+            entry.credentials.token_endpoint = Some(update.token_endpoint);
+            entry.credentials.issuer_url = Some(update.issuer_url);
+            entry.credentials.scopes = update.scopes.filter(|s| !s.trim().is_empty());
+            if let Some(region) = update.region.filter(|s| !s.trim().is_empty()) {
+                entry.credentials.region = Some(region.clone());
+                entry.credentials.auth_region = Some(region);
+            }
+            if let Some(email) = update.email.filter(|s| !s.trim().is_empty()) {
+                entry.credentials.email = Some(email);
+            }
+            entry.credentials.start_url = None;
+            entry.credentials.profile_arn = None;
+            entry.credentials.kiro_api_key = None;
+
+            entry.failure_count = 0;
             entry.refresh_failure_count = 0;
+            entry.disabled = false;
+            entry.disabled_reason = None;
+            entry.throttled_until = None;
+            entry.rate_limited_until = None;
         }
+
+        self.model_cache.lock().remove(id);
         self.persist_credentials()?;
-        tracing::info!("凭据 #{} external_idp Token 已更新", id);
+        self.select_highest_priority();
+        tracing::info!("凭据 #{} 企业 SSO (external_idp) 凭据已完整更新", id);
+        Ok(())
+    }
+
+    /// Replaces an existing account with the complete credential set from one AWS IdC Portal login.
+    pub async fn replace_idc_relogin_credentials(
+        &self,
+        id: u64,
+        update: IdcReloginCredentials,
+    ) -> anyhow::Result<()> {
+        let tmp_creds = KiroCredentials {
+            refresh_token: Some(update.refresh_token.clone()),
+            ..Default::default()
+        };
+        validate_refresh_token(&tmp_creds)?;
+
+        if update.access_token.is_empty()
+            || update.client_id.is_empty()
+            || update.client_secret.is_empty()
+            || update.region.trim().is_empty()
+            || update.start_url.trim().is_empty()
+        {
+            anyhow::bail!("AWS IdC 重新登录返回的凭据不完整");
+        }
+
+        {
+            let _guard = self.refresh_lock.lock().await;
+            let mut entries = self.entries.lock();
+            let idx = entries
+                .iter()
+                .position(|entry| entry.id == id)
+                .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
+
+            let new_hash = sha256_hex(&update.refresh_token);
+            let duplicate = entries.iter().enumerate().any(|(i, e)| {
+                i != idx
+                    && e.credentials
+                        .refresh_token
+                        .as_ref()
+                        .map(|t| sha256_hex(t) == new_hash)
+                        .unwrap_or(false)
+            });
+            if duplicate {
+                anyhow::bail!("refreshToken 与其他凭据重复");
+            }
+
+            let entry = &mut entries[idx];
+            entry.credentials.access_token = Some(update.access_token);
+            entry.credentials.refresh_token = Some(update.refresh_token);
+            entry.credentials.expires_at = update.expires_at;
+            entry.credentials.auth_method = Some("idc".to_string());
+            entry.credentials.provider = Some(update.provider);
+            entry.credentials.client_id = Some(update.client_id);
+            entry.credentials.client_secret = Some(update.client_secret);
+            entry.credentials.region = Some(update.region.clone());
+            entry.credentials.auth_region = Some(update.region);
+            entry.credentials.start_url = Some(update.start_url);
+            entry.credentials.token_endpoint = None;
+            entry.credentials.issuer_url = None;
+            entry.credentials.scopes = None;
+            entry.credentials.kiro_api_key = None;
+
+            entry.failure_count = 0;
+            entry.refresh_failure_count = 0;
+            entry.disabled = false;
+            entry.disabled_reason = None;
+            entry.throttled_until = None;
+            entry.rate_limited_until = None;
+        }
+
+        self.model_cache.lock().remove(id);
+        self.persist_credentials()?;
+        self.select_highest_priority();
+        tracing::info!("凭据 #{} AWS IdC 凭据已完整更新", id);
         Ok(())
     }
 
@@ -5512,7 +5670,9 @@ impl MultiTokenManager {
         // 无条件调用 refresh_token
         let global_proxy = self.proxy.lock().clone();
         let effective_proxy = credentials.effective_proxy(global_proxy.as_ref());
-        let new_creds = refresh_token(&credentials, &self.config, effective_proxy.as_ref()).await?;
+        let new_creds = self
+            .refresh_or_note(id, &credentials, effective_proxy.as_ref())
+            .await?;
 
         // 更新 entries 中对应凭据
         {
@@ -7136,6 +7296,50 @@ mod tests {
         assert!(first.disabled);
         assert_eq!(first.refresh_failure_count, MAX_FAILURES_PER_CREDENTIAL);
         assert_eq!(snapshot.current_id, 2);
+    }
+
+    #[test]
+    fn note_refresh_failure_counts_and_disables_invalid_token() {
+        let manager = MultiTokenManager::new(
+            Config::default(),
+            vec![KiroCredentials::default()],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+
+        manager.note_refresh_failure(1, &anyhow::anyhow!("IdC Token 刷新失败: 400 invalid_request"));
+        let entry = manager
+            .snapshot()
+            .entries
+            .into_iter()
+            .find(|e| e.id == 1)
+            .unwrap();
+        assert_eq!(entry.refresh_failure_count, 1);
+        assert!(!entry.disabled);
+
+        manager.note_refresh_failure(1, &UpstreamRateLimitError::new(None).into());
+        let entry = manager
+            .snapshot()
+            .entries
+            .into_iter()
+            .find(|e| e.id == 1)
+            .unwrap();
+        assert_eq!(entry.refresh_failure_count, 1);
+
+        let invalid = RefreshTokenInvalidError {
+            message: "invalid_grant".to_string(),
+        };
+        manager.note_refresh_failure(1, &anyhow::Error::from(invalid));
+        let entry = manager
+            .snapshot()
+            .entries
+            .into_iter()
+            .find(|e| e.id == 1)
+            .unwrap();
+        assert!(entry.disabled);
+        assert_eq!(entry.disabled_reason.as_deref(), Some("InvalidRefreshToken"));
     }
 
     #[tokio::test]

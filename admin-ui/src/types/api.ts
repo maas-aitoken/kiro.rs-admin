@@ -43,6 +43,10 @@ export interface CredentialStatusItem {
   throttledRemainingSecs?: number
   /** 普通 429 策略冷却剩余毫秒数（>0 表示冷却中） */
   rateLimitedRemainingMs?: number
+  /** 最近 10 分钟速率类账号级 429 次数（熔断计数） */
+  rateLimit429Last10m?: number
+  /** 速率类冷却当前的逐级次数（逐级窗口内无新 429 时为 0） */
+  rateLimitStrikes?: number
   endpoint: string
   /** 账号所属分组（可属于多个分组） */
   groups?: string[]
@@ -599,7 +603,7 @@ export interface TraceAttempt {
   endpoint: string
   /** 上游 HTTP 状态码；null = 网络层失败 */
   httpStatus: number | null
-  /** success / quota_exhausted / account_throttled / local_rate_limited / account_suspended / auth_failed / model_restricted / transient / network_error / bad_request / unknown */
+  /** success / quota_exhausted / account_throttled / rate_limit_breaker / local_rate_limited / account_suspended / auth_failed / model_restricted / transient / network_error / bad_request / unknown */
   outcome: string
   /** 上游错误体片段（已截断） */
   errorSnippet: string | null

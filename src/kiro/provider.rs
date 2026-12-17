@@ -19,11 +19,12 @@ use crate::admin::trace_db::{
 use crate::anthropic::converter::normalize_model_id;
 use crate::http_client::{ProxyConfig, build_client_with_timeouts};
 use crate::kiro::endpoint::{
-    KiroEndpoint, RequestContext, is_model_capacity_limited, is_model_temporarily_unavailable,
+    KiroEndpoint, RequestContext, image_count_exceeded_message, is_model_capacity_limited,
+    is_model_temporarily_unavailable,
 };
 use crate::kiro::error::{
-    UpstreamModelAccessRestrictedError, UpstreamModelUnavailableError, UpstreamRateLimitError, UpstreamTimeoutError,
-    is_response_timeout,
+    UpstreamInvalidRequestError, UpstreamModelAccessRestrictedError, UpstreamModelUnavailableError,
+    UpstreamRateLimitError, UpstreamTimeoutError, is_response_timeout,
 };
 use crate::kiro::machine_id;
 use crate::kiro::model::credentials::KiroCredentials;
@@ -1013,6 +1014,7 @@ impl KiroProvider {
                 }
             };
 
+            let sent_at = Instant::now();
             let response = match self
                 .execute_mcp_request_with_proxy_failover(
                     &endpoint,
@@ -1052,7 +1054,7 @@ impl KiroProvider {
 
             // 成功响应
             if status.is_success() {
-                self.token_manager.report_success(ctx.id);
+                self.token_manager.report_success_for_request(ctx.id, sent_at);
                 return Ok(response);
             }
 
@@ -1115,13 +1117,17 @@ impl KiroProvider {
                 return Err(error.into());
             }
 
-            // 账号级限流：达到命中阈值后冷却当前凭据并切换
-            if status.as_u16() == 429
+            // 账号级限流：达到命中阈值（或熔断）后冷却当前凭据并切换
+            let mcp_throttle_kind = (status.as_u16() == 429)
+                .then(|| endpoint.account_throttle_kind(&body))
+                .flatten();
+            let mcp_breaker_tripped = mcp_throttle_kind
+                .is_some_and(|kind| self.token_manager.observe_account_throttle(ctx.id, kind));
+            if let Some(kind) = mcp_throttle_kind
                 && self.token_manager.get_account_throttle_failover()
-                && let Some(kind) = endpoint.account_throttle_kind(&body)
             {
                 let (hits, should_cool) = self.token_manager.record_account_throttle_hit(ctx.id);
-                if !should_cool {
+                if !should_cool && !mcp_breaker_tripped {
                     let delay_ms = self.token_manager.get_account_throttle_retry_delay_ms();
                     tracing::warn!(
                         "MCP 请求失败（账号级限流，凭据 #{} 第 {} 次命中，未达冷却阈值，退避 {}ms 后重试）",
@@ -1140,25 +1146,24 @@ impl KiroProvider {
                     }
                     continue;
                 }
-                let cooldown = self.token_manager.account_throttle_cooldown(kind);
-                let cooldown_secs = cooldown.as_secs();
-                tracing::warn!(
-                    "MCP 请求失败（账号级 429 {:?}，凭据 #{} 冷却 {}s 并切换）: {}",
-                    kind,
-                    ctx.id,
-                    cooldown_secs,
-                    body
-                );
-                let remaining = self.token_manager.report_account_throttled_for_request(
+                let report = self.token_manager.report_account_throttled_for_request(
                     ctx.id,
                     kind,
-                    cooldown,
+                    mcp_breaker_tripped,
                     None,
                     group,
                 );
+                tracing::warn!(
+                    "MCP 请求失败（账号级 429 {:?}{}，凭据 #{} 冷却 {}s 并切换）: {}",
+                    kind,
+                    if mcp_breaker_tripped { "，已熔断" } else { "" },
+                    ctx.id,
+                    report.cooldown.as_secs(),
+                    body
+                );
                 let (rate_limit, must_wait_for_upstream) =
-                    account_rate_limit_with_fallback(rate_limit_error, cooldown_secs);
-                if must_wait_for_upstream || remaining == 0 {
+                    account_rate_limit_with_fallback(rate_limit_error, report.retry_after_secs);
+                if must_wait_for_upstream || report.remaining == 0 {
                     return Err(rate_limit.into());
                 }
                 last_error = Some(rate_limit.into());
@@ -1531,7 +1536,8 @@ impl KiroProvider {
                     None,
                     attempt_start,
                 );
-                self.token_manager.report_success(ctx.id);
+                self.token_manager
+                    .report_success_for_request(ctx.id, stage_execute_start);
                 if let Some(session) = session.as_deref() {
                     self.token_manager.bind_session(session, ctx.id);
                 }
@@ -1748,6 +1754,31 @@ impl KiroProvider {
                 anyhow::bail!("{} API 请求失败: {} {}", api_type, status, body);
             }
 
+            // IMAGE_COUNT_EXCEEDED 以 429 返回但属于请求本身的问题，换端点、换号都会同样失败；
+            // 必须在下方多端点降级链之前拦截。
+            if self.token_manager.reject_image_count_exceeded()
+                && let Some(upstream_message) = image_count_exceeded_message(&body)
+            {
+                tracing::warn!(
+                    "API 请求失败（请求图片数超过上游上限，返回 400 不重试）: {} {}",
+                    status,
+                    body
+                );
+                Self::emit_attempt(
+                    sink, attempt, ctx.id, endpoint_name, Some(status.as_u16()),
+                    outcome::BAD_REQUEST, Some(&body), attempt_start,
+                );
+                let message = if upstream_message.is_empty() {
+                    "Too many images in the request. Reduce the number of images and retry.".to_string()
+                } else {
+                    format!(
+                        "Too many images in the request ({}). Reduce the number of images and retry.",
+                        upstream_message
+                    )
+                };
+                return Err(UpstreamInvalidRequestError { message }.into());
+            }
+
             // 524 / gateway timeout：上游边缘层超时，继续在本次请求内重试（含换端点）通常只会
             // 放大客户端等待时间和 Claude 端 Retrying 轮数；快速返回，让客户端下一次调用重新建连。
             // 同样必须在多端点降级链之前拦截。
@@ -1764,17 +1795,13 @@ impl KiroProvider {
                 anyhow::bail!("{} API 请求失败: {} {}", api_type, status, body);
             }
 
-            // 多端点降级链（换桶不换号）：q / runtime.kiro.dev / codewhisperer 等是相互独立
-            // 的限流桶，一个不可用时另一个仍可 200。对齐 demo 的多端点重试——在 429/408/5xx
-            // 等「换端点可能有用」的瞬态错误上，用**同一张凭据**沿 fallback_chain() 依次重发。
-            //
-            // 关键：本块必须在下方「账号级风控」「瞬态重试」两个分支**之前**执行。
-            // 否则含 "suspicious activity" 的账号级 429 会被风控分支先行拦截、冷却当前凭据并
-            // 换号重试——始终停留在同一端点，永远轮不到备用桶，表现为「主端点连续重试几次才切」。
-            // 前置后：任何可换端点的错误都先用同一张凭据沿链重发（不计 attempt、不退避、不切凭据）。
+            // 多端点降级链（换桶不换号）：在 408/5xx、普通 429、容量类 429 等「换端点可能有用」的
+            // 瞬态错误上，用**同一张凭据**沿 fallback_chain() 依次重发（不计 attempt、不退避、不切凭据）。
             // - 链中某桶成功 → 直接返回（trace 记为该桶 success，可见完整降级链路）。
-            // - 整条链都失败 → 落回下方按原始（主端点）响应体分类：账号级风控走冷却换号，
+            // - 整条链都失败 → 落回下方按原始（主端点）响应体分类：账号级限流走冷却换号，
             //   普通瞬态走退避重试；下一轮迭代再以主端点起手，形成桶间来回。
+            // 各端点共享账号级限流：账号级 429 默认仍走降级链，`accountThrottleSkipEndpointFallback`
+            // 打开或本跳熔断时跳过。
             // 429 分类：账号级限流（换号）/ 容量类（原号重试）/ 其它普通 429（按 retryMode）。
             let is_429 = status.as_u16() == 429;
             let throttle_kind = if is_429 {
@@ -1786,6 +1813,17 @@ impl KiroProvider {
             // 仅在账号风控转移开启时为 Some；下方冷却分支按类型取冷却时长。
             let account_throttled =
                 throttle_kind.filter(|_| self.token_manager.get_account_throttle_failover());
+            // 熔断只在账号风控转移开启时生效。
+            let breaker_tripped = match throttle_kind {
+                Some(kind) => {
+                    self.token_manager.observe_account_throttle(ctx.id, kind)
+                        && account_throttled.is_some()
+                }
+                None => false,
+            };
+            let skip_endpoint_fallback = account_throttled.is_some()
+                && (breaker_tripped
+                    || self.token_manager.get_account_throttle_skip_endpoint_fallback());
             let capacity_limited =
                 is_429 && !account_rate_limited && is_model_capacity_limited(&body);
 
@@ -1795,7 +1833,9 @@ impl KiroProvider {
                 // 分支因此不再重复发射本跳，仅保留控制流。
                 Self::emit_attempt(
                     sink, attempt, ctx.id, endpoint_name, Some(status.as_u16()),
-                    if account_throttled.is_some() {
+                    if breaker_tripped {
+                        outcome::RATE_LIMIT_BREAKER
+                    } else if account_throttled.is_some() {
                         outcome::ACCOUNT_THROTTLED
                     } else {
                         outcome::TRANSIENT
@@ -1805,8 +1845,13 @@ impl KiroProvider {
                 );
 
                 // 沿降级链依次尝试每个备用桶（换桶不换号），命中第一个 2xx 即返回；
-                // 整条链都失败才落回下方的账号风控/瞬态重试逻辑。参考 demo 的多端点重试。
-                for fb_name in endpoint.fallback_chain() {
+                // 整条链都失败才落回下方的账号风控/瞬态重试逻辑。
+                let fallback_chain: &[&str] = if skip_endpoint_fallback {
+                    &[]
+                } else {
+                    endpoint.fallback_chain()
+                };
+                for fb_name in fallback_chain {
                     let Some(fb_endpoint) = self.endpoints.get(*fb_name).cloned() else {
                         continue;
                     };
@@ -1835,15 +1880,25 @@ impl KiroProvider {
                                 sink, attempt, ctx.id, fb_name, Some(fb_status.as_u16()),
                                 outcome::SUCCESS, None, fb_start,
                             );
-                            self.token_manager.report_success(ctx.id);
-                            if let Some(session) = session.as_deref() {
-                                self.token_manager.bind_session(session, ctx.id);
+                            if account_throttled.is_some()
+                                && self
+                                    .token_manager
+                                    .get_account_throttle_keep_state_on_success()
+                            {
+                                // 备用端点与主端点共享账号级限流，这次成功不说明账号已恢复。
+                                self.token_manager.report_success_after_throttle(ctx.id);
+                            } else {
+                                self.token_manager.report_success_for_request(ctx.id, fb_start);
+                                if let Some(session) = session.as_deref() {
+                                    self.token_manager.bind_session(session, ctx.id);
+                                }
                             }
                             tracing::info!(
-                                "凭据 #{} 在备用端点 [{}] 成功（主端点 [{}] 此前 429）",
+                                "凭据 #{} 在备用端点 [{}] 成功（主端点 [{}] 此前 {}）",
                                 ctx.id,
                                 fb_name,
-                                endpoint_name
+                                endpoint_name,
+                                status.as_u16()
                             );
                             return Ok(KiroCallResult {
                                 response: fb_resp,
@@ -1958,9 +2013,9 @@ impl KiroProvider {
 
             // 账号级限流：仅当前凭据被针对，故障转移到其它凭据可立即恢复（受配置开关控制）。
             if let Some(kind) = account_throttled {
-                // 命中次数未达 accountThrottleMinHits：原号退避后重试，不冷却。
+                // 命中次数未达 accountThrottleMinHits：原号退避后重试，不冷却（熔断时直接冷却）。
                 let (hits, should_cool) = self.token_manager.record_account_throttle_hit(ctx.id);
-                if !should_cool {
+                if !should_cool && !breaker_tripped {
                     let delay_ms = self.token_manager.get_account_throttle_retry_delay_ms();
                     tracing::warn!(
                         "API 请求失败（账号级限流，凭据 #{} 第 {}/{} 次命中，未达冷却阈值，退避 {}ms 后重试，尝试 {}/{}）: {}",
@@ -1983,34 +2038,35 @@ impl KiroProvider {
                     continue;
                 }
 
-                // 风控按 accountThrottleCooldownSecs 长冷却；速率类限流通常几秒内恢复，
-                // 按 accountRateLimitCooldownSecs 短冷却，避免一次上游抖动冷却掉整个号池。
-                let cooldown = self.token_manager.account_throttle_cooldown(kind);
-                let cooldown_secs = cooldown.as_secs();
-                tracing::warn!(
-                    "API 请求失败（账号级 429 {:?}，凭据 #{} 冷却 {}s 并切换，尝试 {}/{}）: {}",
-                    kind,
+                let report = self.token_manager.report_account_throttled_for_request(
                     ctx.id,
-                    cooldown_secs,
+                    kind,
+                    breaker_tripped,
+                    model.as_deref(),
+                    group,
+                );
+                let strike_note = if report.strikes > 0 {
+                    format!("（速率冷却第 {} 级）", report.strikes)
+                } else {
+                    String::new()
+                };
+                tracing::warn!(
+                    "API 请求失败（账号级 429 {:?}{}，凭据 #{} 冷却 {}s{}并切换，尝试 {}/{}）: {}",
+                    kind,
+                    if breaker_tripped { "，已熔断" } else { "" },
+                    ctx.id,
+                    report.cooldown.as_secs(),
+                    strike_note,
                     attempt + 1,
                     max_retries,
                     body
                 );
-
-                let remaining = self
-                    .token_manager
-                    .report_account_throttled_for_request(
-                        ctx.id,
-                        kind,
-                        cooldown,
-                        model.as_deref(),
-                        group,
-                    );
                 // 本跳 trace 已在上方降级链入口发射，此处只处理冷却与错误传播。
-                // 账号级 429 通常不返回 Retry-After；此时使用本地实际冷却时间，
+                // 账号级 429 通常不返回 Retry-After；此时使用本地冷却时间，
                 // 让下游网关在同一时段内也停止调度该虚拟账号。
+                let remaining = report.remaining;
                 let (rate_limit_error, must_wait_for_upstream) =
-                    account_rate_limit_with_fallback(rate_limit_error, cooldown_secs);
+                    account_rate_limit_with_fallback(rate_limit_error, report.retry_after_secs);
 
                 // 上游给出明确等待时间时必须立即交给客户端遵守，不能在同一请求中
                 // 提前换号重试。无有效 Retry-After 时仍允许按既有策略故障转移。
@@ -2865,12 +2921,17 @@ mod rate_limit_classification_tests {
 
     /// 在请求头中标出凭据 ID，便于测试服务按凭据返回不同响应。
     struct TaggingEndpoint {
+        name: &'static str,
         url: String,
+        fallback: &'static [&'static str],
     }
 
     impl KiroEndpoint for TaggingEndpoint {
         fn name(&self) -> &'static str {
-            "local"
+            self.name
+        }
+        fn fallback_chain(&self) -> &'static [&'static str] {
+            self.fallback
         }
         fn api_url(&self, _ctx: &RequestContext<'_>) -> String {
             self.url.clone()
@@ -2890,17 +2951,32 @@ mod rate_limit_classification_tests {
     }
 
     type Script = Arc<dyn Fn(u64, usize) -> (u16, Vec<u8>) + Send + Sync>;
+    /// `script(凭据 ID, 请求路径, 该凭据第几次请求)`
+    type RouteScript = Arc<dyn Fn(u64, &str, usize) -> (u16, Vec<u8>) + Send + Sync>;
+    type SeenRoutes = Arc<Mutex<Vec<(u64, String)>>>;
 
     /// 启动测试服务。`script(凭据 ID, 该凭据第几次请求)` 返回 (状态码, 响应体)。
     /// 返回地址与按顺序记录的凭据 ID。
     async fn serve(script: Script) -> (std::net::SocketAddr, Arc<Mutex<Vec<u64>>>) {
+        let (addr, seen, _routes) =
+            serve_routes(Arc::new(move |cred, _path, nth| script(cred, nth))).await;
+        (addr, seen)
+    }
+
+    /// 同 [`serve`]，另外按顺序记录 (凭据 ID, 请求路径)，用于区分主端点与备用端点。
+    async fn serve_routes(
+        script: RouteScript,
+    ) -> (std::net::SocketAddr, Arc<Mutex<Vec<u64>>>, SeenRoutes) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let routes: SeenRoutes = Arc::new(Mutex::new(Vec::new()));
         let seen_task = seen.clone();
+        let routes_task = routes.clone();
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let seen = seen_task.clone();
+                let routes = routes_task.clone();
                 let script = script.clone();
                 tokio::spawn(async move {
                     loop {
@@ -2932,12 +3008,19 @@ mod rate_limit_classification_tests {
                             }
                         }
                         let cred: u64 = field("x-cred:").and_then(|v| v.parse().ok()).unwrap_or(0);
+                        let path = head
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .to_string();
                         let nth = {
                             let mut seen = seen.lock();
                             seen.push(cred);
                             seen.iter().filter(|id| **id == cred).count()
                         };
-                        let (status, body) = script(cred, nth);
+                        routes.lock().push((cred, path.clone()));
+                        let (status, body) = script(cred, &path, nth);
                         let mut response = format!(
                             "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n",
                             body.len()
@@ -2951,7 +3034,7 @@ mod rate_limit_classification_tests {
                 });
             }
         });
-        (addr, seen)
+        (addr, seen, routes)
     }
 
     fn provider(addr: std::net::SocketAddr, config: serde_json::Value, ids: &[u64]) -> KiroProvider {
@@ -2970,10 +3053,65 @@ mod rate_limit_classification_tests {
         endpoints.insert(
             "local".to_string(),
             Arc::new(TaggingEndpoint {
+                name: "local",
                 url: format!("http://{addr}/"),
+                fallback: &[],
             }),
         );
         KiroProvider::with_proxy(Arc::new(manager), None, endpoints, "local".to_string(), None)
+    }
+
+    /// 主端点 `local`（路径 `/`）带一个备用端点 `local_fb`（路径 `/fb`），模拟 ide → runtime 降级链。
+    fn provider_with_fallback(
+        addr: std::net::SocketAddr,
+        config: serde_json::Value,
+        ids: &[u64],
+    ) -> KiroProvider {
+        let mut provider = provider(addr, config, ids);
+        provider.endpoints.insert(
+            "local".to_string(),
+            Arc::new(TaggingEndpoint {
+                name: "local",
+                url: format!("http://{addr}/"),
+                fallback: &["local_fb"],
+            }),
+        );
+        provider.endpoints.insert(
+            "local_fb".to_string(),
+            Arc::new(TaggingEndpoint {
+                name: "local_fb",
+                url: format!("http://{addr}/fb"),
+                fallback: &[],
+            }),
+        );
+        provider
+    }
+
+    fn entry_of(
+        provider: &KiroProvider,
+        id: u64,
+    ) -> crate::kiro::token_manager::CredentialEntrySnapshot {
+        provider
+            .token_manager
+            .snapshot()
+            .entries
+            .into_iter()
+            .find(|e| e.id == id)
+            .unwrap()
+    }
+
+    /// 收集每一跳的 (凭据, 端点, outcome)。
+    #[derive(Default)]
+    struct RecordingSink {
+        attempts: Mutex<Vec<(u64, String, String)>>,
+    }
+
+    impl TraceSink for RecordingSink {
+        fn on_attempt(&self, attempt: TraceAttempt) {
+            self.attempts
+                .lock()
+                .push((attempt.credential_id, attempt.endpoint, attempt.outcome));
+        }
     }
 
     fn priority_config(extra: serde_json::Value) -> serde_json::Value {
@@ -3310,5 +3448,336 @@ mod rate_limit_classification_tests {
 
         provider.call_mcp("{}", None).await.unwrap();
         assert_eq!(*seen.lock(), vec![1, 2]);
+    }
+
+    fn route(cred: u64, path: &str) -> (u64, String) {
+        (cred, path.to_string())
+    }
+
+    const IMAGE_COUNT_429: &str = r#"{"message":"too many inline media segments: 102 exceeds limit 100","reason":"IMAGE_COUNT_EXCEEDED"}"#;
+
+    /// 默认（rejectImageCountExceeded 关闭）：图片超限按普通 429 处理，沿降级链并换号，与引入前一致。
+    #[tokio::test]
+    async fn image_count_exceeded_uses_ordinary_429_path_by_default() {
+        let (addr, _seen, routes) = serve_routes(Arc::new(|_, _, _| (429, IMAGE_COUNT_429.into()))).await;
+        let provider = provider_with_fallback(addr, priority_config(serde_json::json!({})), &[1, 2]);
+
+        let error = provider.call_api("{}", None, None).await.err().unwrap();
+        assert!(error.downcast_ref::<UpstreamInvalidRequestError>().is_none());
+        assert!(routes.lock().len() > 2, "旧行为会沿降级链并换号: {:?}", *routes.lock());
+        assert!(routes.lock().iter().any(|(_, path)| path == "/fb"));
+    }
+
+    /// rejectImageCountExceeded：只请求一次上游，返回 400 类型错误，不换号、不冷却、不计失败。
+    #[tokio::test]
+    async fn image_count_exceeded_returns_invalid_request_when_enabled() {
+        let (addr, _seen, routes) = serve_routes(Arc::new(|_, _, _| (429, IMAGE_COUNT_429.into()))).await;
+        let provider = provider_with_fallback(
+            addr,
+            priority_config(serde_json::json!({
+                "rejectImageCountExceeded": true,
+                "accountThrottleSkipEndpointFallback": true
+            })),
+            &[1, 2],
+        );
+        let sink = RecordingSink::default();
+
+        let error = provider.call_api("{}", Some(&sink), None).await.err().unwrap();
+        let invalid = error
+            .downcast_ref::<UpstreamInvalidRequestError>()
+            .expect("应返回 400 类型错误");
+        assert!(invalid.message.contains("102 exceeds limit 100"), "{}", invalid.message);
+        assert_eq!(*routes.lock(), vec![route(1, "/")]);
+        assert_eq!(
+            *sink.attempts.lock(),
+            vec![(1, "local".to_string(), outcome::BAD_REQUEST.to_string())]
+        );
+        let first = entry_of(&provider, 1);
+        assert_eq!(first.failure_count, 0);
+        assert_eq!(first.total_failure_count, 0);
+        assert_eq!(first.rate_limited_remaining_ms, None);
+        assert_eq!(first.rate_limit_429_last_10m, 0);
+    }
+
+    /// 默认（开关全关）：账号级 429 仍用同一凭据走降级链，备用端点成功即返回、绑定会话，与引入前一致。
+    #[tokio::test]
+    async fn account_429_uses_endpoint_fallback_by_default() {
+        let (addr, _seen, routes) = serve_routes(Arc::new(|cred, path, _| match (cred, path) {
+            (1, "/") => (429, ACCOUNT_429.into()),
+            _ => (200, "ok".into()),
+        }))
+        .await;
+        let provider = provider_with_fallback(addr, priority_config(serde_json::json!({})), &[1, 2]);
+        provider.token_manager.report_failure(1);
+        let body = r#"{"conversationState":{"conversationId":"sess-legacy"}}"#;
+
+        let result = provider.call_api(body, None, None).await.unwrap();
+        assert_eq!(result.credential_id, 1);
+        assert_eq!(*routes.lock(), vec![route(1, "/"), route(1, "/fb")]);
+        let first = entry_of(&provider, 1);
+        assert_eq!(first.failure_count, 0, "旧行为：备用成功按 report_success 重置失败计数");
+        assert_eq!(first.rate_limited_remaining_ms, None);
+        assert_eq!(provider.token_manager.session_affinity().stats().active_bindings, 1);
+    }
+
+    /// skipEndpointFallback：账号级 429 不再用同一凭据请求备用端点，直接冷却并换号。
+    #[tokio::test]
+    async fn account_429_skips_endpoint_fallback_when_enabled() {
+        let (addr, _seen, routes) = serve_routes(Arc::new(|cred, path, _| match (cred, path) {
+            (1, "/") => (429, ACCOUNT_429.into()),
+            _ => (200, "ok".into()),
+        }))
+        .await;
+        let provider = provider_with_fallback(
+            addr,
+            priority_config(serde_json::json!({"accountThrottleSkipEndpointFallback": true})),
+            &[1, 2],
+        );
+        let sink = RecordingSink::default();
+
+        let result = provider.call_api("{}", Some(&sink), None).await.unwrap();
+        assert_eq!(result.credential_id, 2);
+        assert_eq!(*routes.lock(), vec![route(1, "/"), route(2, "/")], "不应请求 /fb");
+        assert!(entry_of(&provider, 1).rate_limited_remaining_ms.is_some(), "#1 应进入速率冷却");
+        assert_eq!(entry_of(&provider, 1).rate_limit_429_last_10m, 1);
+        assert_eq!(
+            *sink.attempts.lock(),
+            vec![
+                (1, "local".to_string(), outcome::ACCOUNT_THROTTLED.to_string()),
+                (2, "local".to_string(), outcome::SUCCESS.to_string()),
+            ]
+        );
+    }
+
+    /// skipEndpointFallback 打开时，普通 429 / 5xx 仍走端点降级链（同一凭据换桶）。
+    #[tokio::test]
+    async fn ordinary_errors_keep_endpoint_fallback() {
+        let (addr, _seen, routes) = serve_routes(Arc::new(|cred, path, _| match (cred, path) {
+            (1, "/") => (429, CAPACITY_429.into()),
+            (2, "/") => (503, r#"{"message":"busy"}"#.into()),
+            _ => (200, "ok".into()),
+        }))
+        .await;
+        let provider = provider_with_fallback(
+            addr,
+            priority_config(serde_json::json!({"accountThrottleSkipEndpointFallback": true})),
+            &[1, 2],
+        );
+        assert_eq!(provider.call_api("{}", None, None).await.unwrap().credential_id, 1);
+        assert_eq!(*routes.lock(), vec![route(1, "/"), route(1, "/fb")]);
+
+        // 5xx：#1 冷却后 #2 主端点 503 → 同号备用端点成功
+        provider.token_manager.report_rate_limited(1, Duration::from_secs(60));
+        assert_eq!(provider.call_api("{}", None, None).await.unwrap().credential_id, 2);
+        assert_eq!(routes.lock()[2..], [route(2, "/"), route(2, "/fb")]);
+    }
+
+    /// keepThrottleStateOnSuccess：账号级 429 后仍走降级链；备用端点成功不清该凭据的限流状态，也不绑定会话。
+    #[tokio::test]
+    async fn endpoint_fallback_success_after_account_429_keeps_state_and_binding() {
+        let slot: Arc<std::sync::OnceLock<Arc<MultiTokenManager>>> = Arc::default();
+        let script_slot = slot.clone();
+        let (addr, _seen, routes) = serve_routes(Arc::new(move |cred, path, _| match (cred, path) {
+            (1, "/") => {
+                // 模拟同账号另一个在途请求在此期间触发账号级 429、把 #1 冷却
+                if let Some(manager) = script_slot.get() {
+                    manager.observe_account_throttle(1, crate::kiro::endpoint::AccountThrottleKind::RateLimit);
+                    manager.report_account_throttled_for_request(
+                        1,
+                        crate::kiro::endpoint::AccountThrottleKind::RateLimit,
+                        false,
+                        None,
+                        None,
+                    );
+                }
+                (429, ACCOUNT_429.into())
+            }
+            _ => (200, "ok".into()),
+        }))
+        .await;
+        let provider = provider_with_fallback(
+            addr,
+            priority_config(serde_json::json!({"accountThrottleKeepStateOnSuccess": true})),
+            &[1, 2],
+        );
+        slot.set(provider.token_manager.clone()).ok().unwrap();
+        provider.token_manager.report_failure(1);
+        let body = r#"{"conversationState":{"conversationId":"sess-A"}}"#;
+
+        let result = provider.call_api(body, None, None).await.unwrap();
+        assert_eq!(result.credential_id, 1, "备用端点成功，仍由 #1 返回");
+        assert_eq!(*routes.lock(), vec![route(1, "/"), route(1, "/fb")]);
+
+        let first = entry_of(&provider, 1);
+        assert!(first.rate_limited_remaining_ms.is_some(), "备用成功不应解除冷却");
+        assert_eq!(first.failure_count, 1, "备用成功不重置失败计数");
+        assert_eq!(first.rate_limit_429_last_10m, 2);
+        assert_eq!(first.success_count, 1);
+        let stats = provider.token_manager.session_affinity().stats();
+        assert_eq!(stats.active_bindings, 0, "备用成功不应绑定会话");
+
+        // 同会话下一轮：#1 冷却中，落到 #2 并绑定到 #2
+        assert_eq!(provider.call_api(body, None, None).await.unwrap().credential_id, 2);
+        assert_eq!(provider.token_manager.session_affinity().stats().active_bindings, 1);
+    }
+
+    /// keepThrottleStateOnSuccess 只针对账号级 429：普通 429 的备用端点成功仍会绑定会话。
+    #[tokio::test]
+    async fn endpoint_fallback_success_after_ordinary_429_binds_session() {
+        let (addr, _seen, _routes) = serve_routes(Arc::new(|cred, path, _| match (cred, path) {
+            (1, "/") => (429, CAPACITY_429.into()),
+            _ => (200, "ok".into()),
+        }))
+        .await;
+        let provider = provider_with_fallback(
+            addr,
+            priority_config(serde_json::json!({"accountThrottleKeepStateOnSuccess": true})),
+            &[1, 2],
+        );
+        let body = r#"{"conversationState":{"conversationId":"sess-B"}}"#;
+        assert_eq!(provider.call_api(body, None, None).await.unwrap().credential_id, 1);
+        assert_eq!(provider.token_manager.session_affinity().stats().active_bindings, 1);
+    }
+
+    /// keepThrottleStateOnSuccess：交替「账号级 429 / 成功」时命中计数不被成功清零，累计到 minHits 后冷却换号。
+    #[tokio::test]
+    async fn alternating_account_429_and_success_accumulates_hits() {
+        // #1 奇数次请求 429、偶数次成功
+        let (addr, seen) = serve(Arc::new(|cred, nth| {
+            if cred == 1 && nth % 2 == 1 { (429, ACCOUNT_429.into()) } else { (200, "ok".into()) }
+        }))
+        .await;
+        let provider = provider(
+            addr,
+            priority_config(serde_json::json!({
+                "accountThrottleMinHits": 3,
+                "accountThrottleHitWindowSecs": 60,
+                "accountThrottleRetryDelayMs": 0,
+                "accountThrottleKeepStateOnSuccess": true
+            })),
+            &[1, 2],
+        );
+
+        // 第 1、2 个请求：#1 429（命中 1、2，未达阈值）→ 原号重试成功
+        assert_eq!(provider.call_api("{}", None, None).await.unwrap().credential_id, 1);
+        assert_eq!(provider.call_api("{}", None, None).await.unwrap().credential_id, 1);
+        // 第 3 个请求：命中 3 → 冷却 #1 并切到 #2
+        assert_eq!(provider.call_api("{}", None, None).await.unwrap().credential_id, 2);
+        assert_eq!(*seen.lock(), vec![1, 1, 1, 1, 1, 2]);
+        assert!(entry_of(&provider, 1).rate_limited_remaining_ms.is_some());
+    }
+
+    /// 10 分钟内速率类 429 达到熔断阈值：按 cooldownSecs 冷却，trace 记 rate_limit_breaker。
+    #[tokio::test]
+    async fn rate_limit_breaker_cools_for_risk_cooldown_and_traces_outcome() {
+        let (addr, _seen, routes) = serve_routes(Arc::new(|cred, path, _| match (cred, path) {
+            (1, "/") => (429, ACCOUNT_429.into()),
+            _ => (200, "ok".into()),
+        }))
+        .await;
+        let provider = provider_with_fallback(
+            addr,
+            // 端点降级保持默认（仍走降级链）：熔断这一跳也不再请求备用端点
+            priority_config(serde_json::json!({
+                "accountRateLimitBreakerEnabled": true,
+                "accountRateLimitBreakerHits": 3,
+                "accountThrottleCooldownSecs": 1800,
+                "accountRateLimitCooldownSecs": 20
+            })),
+            &[1, 2],
+        );
+        for _ in 0..2 {
+            provider
+                .token_manager
+                .observe_account_throttle(1, crate::kiro::endpoint::AccountThrottleKind::RateLimit);
+        }
+        let sink = RecordingSink::default();
+
+        assert_eq!(provider.call_api("{}", Some(&sink), None).await.unwrap().credential_id, 2);
+        assert_eq!(*routes.lock(), vec![route(1, "/"), route(2, "/")]);
+        assert_eq!(sink.attempts.lock()[0].2, outcome::RATE_LIMIT_BREAKER);
+        let remaining_ms = entry_of(&provider, 1).rate_limited_remaining_ms.unwrap();
+        assert!(remaining_ms > 1_000_000, "熔断应冷却 cooldownSecs: {remaining_ms}");
+    }
+
+    /// 所有凭据都在冷却：先返回带 Retry-After 的 429（取作用域内最早恢复时间），
+    /// 之后的请求返回「所有凭据均已禁用」，不 panic、不再请求上游。
+    #[tokio::test]
+    async fn all_credentials_cooling_returns_rate_limit_then_exhausted() {
+        let (addr, seen) = serve(Arc::new(|_, _| (429, ACCOUNT_429.into()))).await;
+        let provider = provider(
+            addr,
+            priority_config(serde_json::json!({
+                "accountRateLimitCooldownSecs": 20,
+                "accountThrottleCooldownSecs": 1800,
+                "accountRateLimitBreakerEnabled": true,
+                "accountRateLimitBreakerHits": 1
+            })),
+            &[1, 2],
+        );
+        // #2 已在 20s 速率冷却中
+        provider.token_manager.report_account_throttled_for_request(
+            2,
+            crate::kiro::endpoint::AccountThrottleKind::RateLimit,
+            false,
+            None,
+            None,
+        );
+
+        // #1 熔断（阈值 1）冷却 1800s；Retry-After 取 #2 的约 20s，而不是 1800s
+        let error = provider.call_api("{}", None, None).await.err().unwrap();
+        let rate_limit = error
+            .downcast_ref::<UpstreamRateLimitError>()
+            .expect("应返回类型化 429");
+        assert_eq!(rate_limit.retry_after(), Some("20"));
+        assert_eq!(*seen.lock(), vec![1]);
+
+        let error = provider.call_api("{}", None, None).await.err().unwrap();
+        assert!(
+            error.to_string().contains("所有凭据均已禁用"),
+            "全部冷却时应返回凭据耗尽: {error}"
+        );
+        assert_eq!(*seen.lock(), vec![1], "全部冷却时不应再请求上游");
+    }
+
+    /// keepThrottleStateOnSuccess：#1 的一个在途请求成功前，另一个请求让 #1 进入账号级冷却；
+    /// 这次成功不解除冷却。默认关闭时照常解除（与引入前一致）。
+    #[tokio::test]
+    async fn in_flight_success_does_not_clear_cooldown_set_after_it_was_sent() {
+        for (enabled, expect_cooling) in [(false, false), (true, true)] {
+            in_flight_success_case(enabled, expect_cooling).await;
+        }
+    }
+
+    async fn in_flight_success_case(enabled: bool, expect_cooling: bool) {
+        let slot: Arc<std::sync::OnceLock<Arc<MultiTokenManager>>> = Arc::default();
+        let script_slot = slot.clone();
+        let (addr, _seen) = serve(Arc::new(move |_, _| {
+            if let Some(manager) = script_slot.get() {
+                manager.observe_account_throttle(1, crate::kiro::endpoint::AccountThrottleKind::RateLimit);
+                manager.report_account_throttled_for_request(
+                    1,
+                    crate::kiro::endpoint::AccountThrottleKind::RateLimit,
+                    false,
+                    None,
+                    None,
+                );
+            }
+            (200, "ok".into())
+        }))
+        .await;
+        let provider = provider(
+            addr,
+            priority_config(serde_json::json!({"accountThrottleKeepStateOnSuccess": enabled})),
+            &[1, 2],
+        );
+        slot.set(provider.token_manager.clone()).ok().unwrap();
+
+        assert_eq!(provider.call_api("{}", None, None).await.unwrap().credential_id, 1);
+        assert_eq!(
+            entry_of(&provider, 1).rate_limited_remaining_ms.is_some(),
+            expect_cooling,
+            "keepThrottleStateOnSuccess={enabled}"
+        );
     }
 }

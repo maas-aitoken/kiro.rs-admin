@@ -358,6 +358,59 @@ pub struct Config {
     #[serde(default = "default_account_throttle_hit_window_secs")]
     pub account_throttle_hit_window_secs: u64,
 
+    // ---- 账号级 429 保护：以下开关默认全部关闭，关闭时行为与引入前一致 ----
+
+    /// 账号级 429（速率类 / 风控）不再用同一凭据沿端点降级链重发，直接记命中、冷却、换号（默认 false）。
+    ///
+    /// 备用端点与主端点共享账号级限流。普通 429 / 408 / 5xx / 容量类不受影响，始终走降级链。
+    #[serde(default)]
+    pub account_throttle_skip_endpoint_fallback: bool,
+
+    /// 成功不清账号级限流状态（默认 false）：账号级 429 后的备用端点成功、并发在途请求的成功都不解除冷却，
+    /// 命中计数按 `account_throttle_hit_window_secs` 自然过期。
+    #[serde(default)]
+    pub account_throttle_keep_state_on_success: bool,
+
+    /// 速率类冷却逐级加长（默认 false）：逐级窗口内第 n 次冷却为
+    /// `account_rate_limit_cooldown_secs × 2^(n-1)`，上限 `account_rate_limit_cooldown_max_secs`。
+    #[serde(default)]
+    pub account_rate_limit_escalation_enabled: bool,
+
+    /// 速率类冷却逐级窗口（秒，默认 1800）。
+    #[serde(default = "default_account_rate_limit_escalation_window_secs")]
+    pub account_rate_limit_escalation_window_secs: u64,
+
+    /// 速率类逐级冷却的上限（秒，默认 1800）。小于基础冷却时按基础冷却。
+    #[serde(default = "default_account_rate_limit_cooldown_max_secs")]
+    pub account_rate_limit_cooldown_max_secs: u64,
+
+    /// 单凭据 10 分钟内速率类账号级 429 达到 `account_rate_limit_breaker_hits` 次即熔断，
+    /// 按 `account_throttle_cooldown_secs` 冷却（默认 false）。
+    #[serde(default)]
+    pub account_rate_limit_breaker_enabled: bool,
+
+    /// 熔断阈值（默认 30）。
+    #[serde(default = "default_account_rate_limit_breaker_hits")]
+    pub account_rate_limit_breaker_hits: u32,
+
+    /// 新凭据预热（默认 false）：`createdAt` 距今不足 `credential_warmup_hours` 的凭据，
+    /// 有效 RPM 上限为 `min(rpmLimit, credential_warmup_rpm)`。
+    #[serde(default)]
+    pub credential_warmup_enabled: bool,
+
+    /// 预热时长（小时，默认 48）。
+    #[serde(default = "default_credential_warmup_hours")]
+    pub credential_warmup_hours: u64,
+
+    /// 预热期内的 RPM 上限（默认 20）。
+    #[serde(default = "default_credential_warmup_rpm")]
+    pub credential_warmup_rpm: u32,
+
+    /// 上游返回 `IMAGE_COUNT_EXCEEDED`（请求里的图片数超过上游上限）时直接返回 400，
+    /// 不走端点降级链、不换号、不计入凭据失败（默认 false：按普通 429 处理）。
+    #[serde(default)]
+    pub reject_image_count_exceeded: bool,
+
     /// 非账号级 429（如 `INSUFFICIENT_MODEL_CAPACITY`）是否在网关内重试（默认 true）。
     ///
     /// 关闭后这类 429 直接返回客户端，由客户端自行退避。
@@ -573,6 +626,26 @@ fn default_account_throttle_hit_window_secs() -> u64 {
     60
 }
 
+fn default_account_rate_limit_escalation_window_secs() -> u64 {
+    30 * 60
+}
+
+fn default_account_rate_limit_cooldown_max_secs() -> u64 {
+    30 * 60
+}
+
+fn default_account_rate_limit_breaker_hits() -> u32 {
+    30
+}
+
+fn default_credential_warmup_hours() -> u64 {
+    48
+}
+
+fn default_credential_warmup_rpm() -> u32 {
+    20
+}
+
 fn default_self_heal_min_interval_secs() -> u64 {
     300
 }
@@ -667,6 +740,18 @@ impl Default for Config {
             account_throttle_min_hits: default_account_throttle_min_hits(),
             account_throttle_retry_delay_ms: default_account_throttle_retry_delay_ms(),
             account_throttle_hit_window_secs: default_account_throttle_hit_window_secs(),
+            account_throttle_skip_endpoint_fallback: false,
+            account_throttle_keep_state_on_success: false,
+            account_rate_limit_escalation_enabled: false,
+            account_rate_limit_escalation_window_secs:
+                default_account_rate_limit_escalation_window_secs(),
+            account_rate_limit_cooldown_max_secs: default_account_rate_limit_cooldown_max_secs(),
+            account_rate_limit_breaker_enabled: false,
+            account_rate_limit_breaker_hits: default_account_rate_limit_breaker_hits(),
+            credential_warmup_enabled: false,
+            credential_warmup_hours: default_credential_warmup_hours(),
+            credential_warmup_rpm: default_credential_warmup_rpm(),
+            reject_image_count_exceeded: false,
             model_api_429_retry_enabled: true,
             self_heal_enabled: true,
             self_heal_min_interval_secs: default_self_heal_min_interval_secs(),

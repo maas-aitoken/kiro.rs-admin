@@ -685,6 +685,8 @@ impl AdminService {
                     disabled_reason: entry.disabled_reason,
                     throttled_remaining_secs: entry.throttled_remaining_secs,
                     rate_limited_remaining_ms: entry.rate_limited_remaining_ms,
+                    rate_limit_429_last_10m: entry.rate_limit_429_last_10m,
+                    rate_limit_strikes: entry.rate_limit_strikes,
                     endpoint: entry.endpoint.unwrap_or_else(|| default_endpoint.clone()),
                     groups: entry.groups,
                     source_channel: entry.source_channel,
@@ -2608,13 +2610,25 @@ impl AdminService {
 
     /// 获取账号级风控故障转移配置
     pub fn get_account_throttle_config(&self) -> AccountThrottleConfigResponse {
+        let s = self.token_manager.account_throttle_settings();
         AccountThrottleConfigResponse {
-            failover: self.token_manager.get_account_throttle_failover(),
-            cooldown_secs: self.token_manager.get_account_throttle_cooldown_secs(),
-            rate_limit_cooldown_secs: self.token_manager.get_account_rate_limit_cooldown_secs(),
-            min_hits: self.token_manager.get_account_throttle_min_hits(),
-            retry_delay_ms: self.token_manager.get_account_throttle_retry_delay_ms(),
-            hit_window_secs: self.token_manager.get_account_throttle_hit_window_secs(),
+            failover: s.failover,
+            cooldown_secs: s.cooldown_secs,
+            rate_limit_cooldown_secs: s.rate_limit_cooldown_secs,
+            min_hits: s.min_hits,
+            retry_delay_ms: s.retry_delay_ms,
+            hit_window_secs: s.hit_window_secs,
+            skip_endpoint_fallback: s.skip_endpoint_fallback,
+            keep_state_on_success: s.keep_state_on_success,
+            rate_limit_escalation_enabled: s.rate_limit_escalation_enabled,
+            rate_limit_escalation_window_secs: s.rate_limit_escalation_window_secs,
+            rate_limit_cooldown_max_secs: s.rate_limit_cooldown_max_secs,
+            rate_limit_breaker_enabled: s.rate_limit_breaker_enabled,
+            rate_limit_breaker_hits: s.rate_limit_breaker_hits,
+            warmup_enabled: s.warmup_enabled,
+            warmup_hours: s.warmup_hours,
+            warmup_rpm: s.warmup_rpm,
+            reject_image_count_exceeded: s.reject_image_count_exceeded,
         }
     }
 
@@ -2630,16 +2644,22 @@ impl AdminService {
             min_hits: req.min_hits,
             retry_delay_ms: req.retry_delay_ms,
             hit_window_secs: req.hit_window_secs,
+            skip_endpoint_fallback: req.skip_endpoint_fallback,
+            keep_state_on_success: req.keep_state_on_success,
+            rate_limit_escalation_enabled: req.rate_limit_escalation_enabled,
+            rate_limit_escalation_window_secs: req.rate_limit_escalation_window_secs,
+            rate_limit_cooldown_max_secs: req.rate_limit_cooldown_max_secs,
+            rate_limit_breaker_enabled: req.rate_limit_breaker_enabled,
+            rate_limit_breaker_hits: req.rate_limit_breaker_hits,
+            warmup_enabled: req.warmup_enabled,
+            warmup_hours: req.warmup_hours,
+            warmup_rpm: req.warmup_rpm,
+            reject_image_count_exceeded: req.reject_image_count_exceeded,
         };
-        if update.failover.is_none()
-            && update.cooldown_secs.is_none()
-            && update.rate_limit_cooldown_secs.is_none()
-            && update.min_hits.is_none()
-            && update.retry_delay_ms.is_none()
-            && update.hit_window_secs.is_none()
-        {
+        if update.is_empty() {
             return Err(AdminServiceError::InvalidCredential(
-                "至少提供 failover、cooldownSecs、rateLimitCooldownSecs、minHits、retryDelayMs、hitWindowSecs 中的一个字段"
+                "至少提供 failover、cooldownSecs、rateLimitCooldownSecs、minHits、retryDelayMs、hitWindowSecs \
+                 或账号级 429 保护字段（skipEndpointFallback 等）中的一个"
                     .to_string(),
             ));
         }

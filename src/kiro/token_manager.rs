@@ -943,6 +943,14 @@ struct CredentialEntry {
     account_throttle_hits: u32,
     /// 当前账号级 429 命中窗口的起点。
     account_throttle_window_start: Option<Instant>,
+    /// 最近一次账号级 429（任意类型）的时间。早于该时刻发出的请求成功时不解除冷却。
+    last_account_throttle_at: Option<Instant>,
+    /// 最近 [`RATE_LIMIT_BREAKER_WINDOW`] 内速率类账号级 429 的时间戳（熔断计数）。
+    rate_limit_429s: VecDeque<Instant>,
+    /// 速率类冷却的逐级次数：冷却结束后 `rateLimitEscalationWindowSecs` 内无新的速率类 429 时清零。
+    rate_limit_strikes: u32,
+    /// 最近一次速率类账号级 429 的时间（逐级清零判定用）。
+    last_rate_limit_429_at: Option<Instant>,
     /// 自愈后仍未成功调用的连续轮数；成功调用后清零。
     self_heal_consecutive_rounds: u32,
     /// 累计自愈次数（仅展示）。
@@ -952,9 +960,87 @@ struct CredentialEntry {
 }
 
 impl CredentialEntry {
+    fn new(id: u64, credentials: KiroCredentials) -> Self {
+        Self {
+            id,
+            credentials,
+            failure_count: 0,
+            total_failure_count: 0,
+            refresh_failure_count: 0,
+            disabled: false,
+            disabled_reason: None,
+            success_count: 0,
+            last_used_at: None,
+            throttled_until: None,
+            rate_limited_until: None,
+            in_flight: 0,
+            current_weight: 0,
+            recent_requests: VecDeque::new(),
+            account_throttle_hits: 0,
+            account_throttle_window_start: None,
+            last_account_throttle_at: None,
+            rate_limit_429s: VecDeque::new(),
+            rate_limit_strikes: 0,
+            last_rate_limit_429_at: None,
+            self_heal_consecutive_rounds: 0,
+            self_heal_total_count: 0,
+            last_self_heal_at: None,
+        }
+    }
+
     fn clear_self_heal_streak(&mut self) {
         self.self_heal_consecutive_rounds = 0;
         self.last_self_heal_at = None;
+    }
+
+    /// 手动启用 / 清除失败计数时一并清掉的账号级 429 运行时状态。
+    fn clear_account_throttle_state(&mut self) {
+        self.account_throttle_hits = 0;
+        self.account_throttle_window_start = None;
+        self.rate_limit_429s.clear();
+        self.rate_limit_strikes = 0;
+        self.last_rate_limit_429_at = None;
+    }
+
+    /// 剔除熔断窗口外的速率类 429 记录，返回窗口内条数。
+    fn prune_rate_limit_429s(&mut self, now: Instant) -> u32 {
+        while let Some(&front) = self.rate_limit_429s.front() {
+            if now.saturating_duration_since(front) > RATE_LIMIT_BREAKER_WINDOW {
+                self.rate_limit_429s.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.rate_limit_429s.len() as u32
+    }
+
+    /// 熔断窗口内的速率类 429 条数（只读）。
+    fn rate_limit_429_count(&self, now: Instant) -> u32 {
+        self.rate_limit_429s
+            .iter()
+            .filter(|&&t| now.saturating_duration_since(t) <= RATE_LIMIT_BREAKER_WINDOW)
+            .count() as u32
+    }
+
+    /// 逐级计数的静默起点：最近一次速率类 429 与当前速率冷却到期时刻取较晚者。
+    /// 冷却期间账号不接流量，静默时间从冷却结束起算。
+    fn rate_limit_quiet_since(&self) -> Option<Instant> {
+        match (self.last_rate_limit_429_at, self.rate_limited_until) {
+            (Some(last), Some(until)) => Some(last.max(until)),
+            (last, None) => last,
+            (None, until) => until,
+        }
+    }
+
+    /// 静默超过逐级窗口时逐级次数视为已清零。`window == 0` 表示关闭逐级。
+    fn effective_rate_limit_strikes(&self, now: Instant, window: StdDuration) -> u32 {
+        if window.is_zero() {
+            return 0;
+        }
+        match self.rate_limit_quiet_since() {
+            Some(since) if now.saturating_duration_since(since) <= window => self.rate_limit_strikes,
+            _ => 0,
+        }
     }
 }
 
@@ -1084,6 +1170,11 @@ pub struct CredentialEntrySnapshot {
     /// 普通 429 策略冷却剩余毫秒数；冷却中且 `> 0` 才返回
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_limited_remaining_ms: Option<u64>,
+    /// 最近 10 分钟速率类账号级 429 次数（熔断计数）
+    #[serde(rename = "rateLimit429Last10m")]
+    pub rate_limit_429_last_10m: u32,
+    /// 速率类冷却当前的逐级次数（逐级窗口内无新 429 时为 0）
+    pub rate_limit_strikes: u32,
     /// 端点名称（未显式配置时返回 None，由 Admin 层回退到默认值）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
@@ -1129,16 +1220,176 @@ pub struct AccountThrottleUpdate {
     pub min_hits: Option<u32>,
     pub retry_delay_ms: Option<u64>,
     pub hit_window_secs: Option<u64>,
+    pub skip_endpoint_fallback: Option<bool>,
+    pub keep_state_on_success: Option<bool>,
+    pub rate_limit_escalation_enabled: Option<bool>,
+    pub rate_limit_escalation_window_secs: Option<u64>,
+    pub rate_limit_cooldown_max_secs: Option<u64>,
+    pub rate_limit_breaker_enabled: Option<bool>,
+    pub rate_limit_breaker_hits: Option<u32>,
+    pub warmup_enabled: Option<bool>,
+    pub warmup_hours: Option<u64>,
+    pub warmup_rpm: Option<u32>,
+    pub reject_image_count_exceeded: Option<bool>,
 }
 
+impl AccountThrottleUpdate {
+    pub fn is_empty(&self) -> bool {
+        self.failover.is_none()
+            && self.cooldown_secs.is_none()
+            && self.rate_limit_cooldown_secs.is_none()
+            && self.min_hits.is_none()
+            && self.retry_delay_ms.is_none()
+            && self.hit_window_secs.is_none()
+            && self.skip_endpoint_fallback.is_none()
+            && self.keep_state_on_success.is_none()
+            && self.rate_limit_escalation_enabled.is_none()
+            && self.rate_limit_escalation_window_secs.is_none()
+            && self.rate_limit_cooldown_max_secs.is_none()
+            && self.rate_limit_breaker_enabled.is_none()
+            && self.rate_limit_breaker_hits.is_none()
+            && self.warmup_enabled.is_none()
+            && self.warmup_hours.is_none()
+            && self.warmup_rpm.is_none()
+            && self.reject_image_count_exceeded.is_none()
+    }
+}
+
+/// 账号级风控的完整生效配置（Admin API 读取）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AccountThrottleSettings {
-    failover: bool,
-    cooldown_secs: u64,
-    rate_limit_cooldown_secs: u64,
-    min_hits: u32,
-    retry_delay_ms: u64,
-    hit_window_secs: u64,
+pub struct AccountThrottleSettings {
+    pub failover: bool,
+    pub cooldown_secs: u64,
+    pub rate_limit_cooldown_secs: u64,
+    pub min_hits: u32,
+    pub retry_delay_ms: u64,
+    pub hit_window_secs: u64,
+    pub skip_endpoint_fallback: bool,
+    pub keep_state_on_success: bool,
+    pub rate_limit_escalation_enabled: bool,
+    pub rate_limit_escalation_window_secs: u64,
+    pub rate_limit_cooldown_max_secs: u64,
+    pub rate_limit_breaker_enabled: bool,
+    pub rate_limit_breaker_hits: u32,
+    pub warmup_enabled: bool,
+    pub warmup_hours: u64,
+    pub warmup_rpm: u32,
+    pub reject_image_count_exceeded: bool,
+}
+
+impl AccountThrottleSettings {
+    fn from_config(c: &Config) -> Self {
+        Self {
+            failover: c.account_throttle_failover,
+            cooldown_secs: c.account_throttle_cooldown_secs,
+            rate_limit_cooldown_secs: c.account_rate_limit_cooldown_secs,
+            min_hits: c.account_throttle_min_hits,
+            retry_delay_ms: c.account_throttle_retry_delay_ms,
+            hit_window_secs: c.account_throttle_hit_window_secs,
+            skip_endpoint_fallback: c.account_throttle_skip_endpoint_fallback,
+            keep_state_on_success: c.account_throttle_keep_state_on_success,
+            rate_limit_escalation_enabled: c.account_rate_limit_escalation_enabled,
+            rate_limit_escalation_window_secs: c.account_rate_limit_escalation_window_secs,
+            rate_limit_cooldown_max_secs: c.account_rate_limit_cooldown_max_secs,
+            rate_limit_breaker_enabled: c.account_rate_limit_breaker_enabled,
+            rate_limit_breaker_hits: c.account_rate_limit_breaker_hits,
+            warmup_enabled: c.credential_warmup_enabled,
+            warmup_hours: c.credential_warmup_hours,
+            warmup_rpm: c.credential_warmup_rpm,
+            reject_image_count_exceeded: c.reject_image_count_exceeded,
+        }
+    }
+
+    fn apply_to_config(&self, c: &mut Config) {
+        c.account_throttle_failover = self.failover;
+        c.account_throttle_cooldown_secs = self.cooldown_secs;
+        c.account_rate_limit_cooldown_secs = self.rate_limit_cooldown_secs;
+        c.account_throttle_min_hits = self.min_hits;
+        c.account_throttle_retry_delay_ms = self.retry_delay_ms;
+        c.account_throttle_hit_window_secs = self.hit_window_secs;
+        c.account_throttle_skip_endpoint_fallback = self.skip_endpoint_fallback;
+        c.account_throttle_keep_state_on_success = self.keep_state_on_success;
+        c.account_rate_limit_escalation_enabled = self.rate_limit_escalation_enabled;
+        c.account_rate_limit_escalation_window_secs = self.rate_limit_escalation_window_secs;
+        c.account_rate_limit_cooldown_max_secs = self.rate_limit_cooldown_max_secs;
+        c.account_rate_limit_breaker_enabled = self.rate_limit_breaker_enabled;
+        c.account_rate_limit_breaker_hits = self.rate_limit_breaker_hits;
+        c.credential_warmup_enabled = self.warmup_enabled;
+        c.credential_warmup_hours = self.warmup_hours;
+        c.credential_warmup_rpm = self.warmup_rpm;
+        c.reject_image_count_exceeded = self.reject_image_count_exceeded;
+    }
+
+    fn merged(self, u: AccountThrottleUpdate) -> Self {
+        Self {
+            failover: u.failover.unwrap_or(self.failover),
+            cooldown_secs: u.cooldown_secs.unwrap_or(self.cooldown_secs),
+            rate_limit_cooldown_secs: u
+                .rate_limit_cooldown_secs
+                .unwrap_or(self.rate_limit_cooldown_secs),
+            min_hits: u.min_hits.unwrap_or(self.min_hits),
+            retry_delay_ms: u.retry_delay_ms.unwrap_or(self.retry_delay_ms),
+            hit_window_secs: u.hit_window_secs.unwrap_or(self.hit_window_secs),
+            skip_endpoint_fallback: u
+                .skip_endpoint_fallback
+                .unwrap_or(self.skip_endpoint_fallback),
+            keep_state_on_success: u
+                .keep_state_on_success
+                .unwrap_or(self.keep_state_on_success),
+            rate_limit_escalation_enabled: u
+                .rate_limit_escalation_enabled
+                .unwrap_or(self.rate_limit_escalation_enabled),
+            rate_limit_escalation_window_secs: u
+                .rate_limit_escalation_window_secs
+                .unwrap_or(self.rate_limit_escalation_window_secs),
+            rate_limit_cooldown_max_secs: u
+                .rate_limit_cooldown_max_secs
+                .unwrap_or(self.rate_limit_cooldown_max_secs),
+            rate_limit_breaker_enabled: u
+                .rate_limit_breaker_enabled
+                .unwrap_or(self.rate_limit_breaker_enabled),
+            rate_limit_breaker_hits: u
+                .rate_limit_breaker_hits
+                .unwrap_or(self.rate_limit_breaker_hits),
+            warmup_enabled: u.warmup_enabled.unwrap_or(self.warmup_enabled),
+            warmup_hours: u.warmup_hours.unwrap_or(self.warmup_hours),
+            warmup_rpm: u.warmup_rpm.unwrap_or(self.warmup_rpm),
+            reject_image_count_exceeded: u
+                .reject_image_count_exceeded
+                .unwrap_or(self.reject_image_count_exceeded),
+        }
+    }
+}
+
+/// 一次账号级 429 冷却的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountThrottleReport {
+    /// 当前请求作用域内仍可用（未禁用、未冷却）的凭据数
+    pub remaining: usize,
+    /// 本次施加的冷却时长（速率类已计入逐级与熔断）
+    pub cooldown: StdDuration,
+    /// 速率类冷却的逐级次数（风控为 0）
+    pub strikes: u32,
+    /// 返回给下游的 Retry-After 秒数：本凭据冷却时长与作用域内最早恢复时间取较小者
+    pub retry_after_secs: u64,
+}
+
+/// 逐级冷却的硬上限（7 天）。config.json 里的上限未经 Admin API 校验，防止 `Instant + 冷却` 溢出。
+const RATE_LIMIT_COOLDOWN_HARD_CAP_SECS: u64 = 7 * 24 * 3600;
+
+/// 第 `strikes` 次速率冷却的时长：`base × 2^(strikes-1)`，上限 `max(max_secs, base)`。
+fn escalated_rate_limit_cooldown(base: StdDuration, strikes: u32, max_secs: u64) -> StdDuration {
+    let base_secs = base.as_secs().max(1);
+    let shift = strikes.saturating_sub(1).min(32);
+    let secs = base_secs.saturating_mul(1u64 << shift);
+    let cap = max_secs
+        .max(base_secs)
+        .min(RATE_LIMIT_COOLDOWN_HARD_CAP_SECS);
+    StdDuration::from_secs(secs.min(cap))
+}
+
+fn ceil_secs(d: StdDuration) -> u64 {
+    d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0))
 }
 
 /// 多凭据 Token 管理器
@@ -1189,6 +1440,29 @@ pub struct MultiTokenManager {
     account_throttle_retry_delay_ms: AtomicU64,
     /// 账号级 429 命中计数窗口秒数（运行时可修改）
     account_throttle_hit_window_secs: AtomicU64,
+    // 账号级 429 保护开关（运行时可修改，默认全部关闭；关闭时行为与引入前一致）
+    /// 账号级 429 不走端点降级链
+    account_throttle_skip_endpoint_fallback: AtomicBool,
+    /// 成功不清账号级限流状态（备用端点成功、在途请求成功、命中计数）
+    account_throttle_keep_state_on_success: AtomicBool,
+    /// 速率类冷却逐级加长
+    account_rate_limit_escalation_enabled: AtomicBool,
+    /// 速率类冷却逐级窗口秒数
+    account_rate_limit_escalation_window_secs: AtomicU64,
+    /// 速率类逐级冷却的上限秒数
+    account_rate_limit_cooldown_max_secs: AtomicU64,
+    /// 10 分钟速率类 429 熔断
+    account_rate_limit_breaker_enabled: AtomicBool,
+    /// 熔断阈值
+    account_rate_limit_breaker_hits: AtomicU32,
+    /// 新凭据预热
+    credential_warmup_enabled: AtomicBool,
+    /// 预热时长（小时）
+    credential_warmup_hours: AtomicU64,
+    /// 预热期内的 RPM 上限
+    credential_warmup_rpm: AtomicU32,
+    /// `IMAGE_COUNT_EXCEEDED` 直接返回 400
+    reject_image_count_exceeded: AtomicBool,
     /// 规范化后的自定义封禁关键词（小写、去空白、去空串，运行时可修改）
     suspended_ban_keywords: Mutex<Vec<String>>,
     /// 封禁识别开关（运行时可修改）
@@ -1447,6 +1721,13 @@ fn credential_matches_request(
 /// RPM 滑动窗口长度：60 秒。
 const RPM_WINDOW: StdDuration = StdDuration::from_secs(60);
 
+/// 速率类账号级 429 熔断的统计窗口：10 分钟（`rateLimit429Last10m` 同口径）。
+const RATE_LIMIT_BREAKER_WINDOW: StdDuration = StdDuration::from_secs(600);
+
+/// 每个凭据熔断窗口内最多保留的 429 时间戳条数，防止异常流量下队列无限增长。
+/// 熔断阈值上限同为该值。
+const RATE_LIMIT_429_HISTORY_CAP: usize = 10_000;
+
 /// 统计 entry 在 [now-60s, now] 窗口内的请求条数（只读，不修改队列）。
 ///
 /// 即使一段时间未 record_request、队列里残留过期项，这里也只统计窗口内的，
@@ -1461,10 +1742,48 @@ fn rpm_window_count(entry: &CredentialEntry, now: Instant) -> u32 {
         .count() as u32
 }
 
-/// 该账号是否已达 RPM 上限。`rpm_limit == 0` 视为不限速，永远返回 false；
-/// 窗口内条数 >= rpm_limit 即达限（恰好等于上限也算超）。
-fn is_rpm_exceeded(entry: &CredentialEntry, now: Instant) -> bool {
-    let limit = entry.credentials.rpm_limit;
+/// 新凭据预热：`createdAt` 距今不足 `hours` 小时的凭据，有效 RPM 上限为 `min(rpmLimit, rpm)`。
+/// `hours == 0` 或 `rpm == 0` 表示不生效（开关关闭时即以此表示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RpmWarmup {
+    hours: u64,
+    rpm: u32,
+}
+
+impl RpmWarmup {
+    /// 凭据当前是否处于预热期。`createdAt` 缺失或无法解析（旧凭据）时不预热。
+    fn applies(&self, credentials: &KiroCredentials, now: DateTime<Utc>) -> bool {
+        if self.hours == 0 || self.rpm == 0 {
+            return false;
+        }
+        let Some(created) = credentials
+            .created_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        else {
+            return false;
+        };
+        let age_secs = now
+            .signed_duration_since(created.with_timezone(&Utc))
+            .num_seconds();
+        // config.json 未经 Admin API 校验，按秒比较避免超大小时数构造 Duration 时溢出
+        let window_secs = self.hours.saturating_mul(3600).min(i64::MAX as u64) as i64;
+        age_secs < window_secs
+    }
+
+    /// 有效 RPM 上限（0 = 不限速）。配置上限为 0（不限速）的预热凭据按预热 RPM 限速。
+    fn effective_limit(&self, credentials: &KiroCredentials, now: DateTime<Utc>) -> u32 {
+        let limit = credentials.rpm_limit;
+        if !self.applies(credentials, now) {
+            return limit;
+        }
+        if limit == 0 { self.rpm } else { limit.min(self.rpm) }
+    }
+}
+
+/// 该账号是否已达 RPM 上限。`limit == 0` 视为不限速，永远返回 false；
+/// 窗口内条数 >= limit 即达限（恰好等于上限也算超）。`limit` 为有效上限（已计入预热）。
+fn is_rpm_exceeded(entry: &CredentialEntry, now: Instant, limit: u32) -> bool {
     if limit == 0 {
         return false; // 不限速
     }
@@ -1472,9 +1791,9 @@ fn is_rpm_exceeded(entry: &CredentialEntry, now: Instant) -> bool {
 }
 
 /// 该账号还要等多少秒，RPM 窗口内的请求数才会降到上限以下（向上取整，至少 1 秒）。
-/// 未设上限或未打满时返回 None。
-fn rpm_retry_after_secs(entry: &CredentialEntry, now: Instant) -> Option<u64> {
-    let limit = entry.credentials.rpm_limit as usize;
+/// 未设上限或未打满时返回 None。`limit` 为有效上限（已计入预热）。
+fn rpm_retry_after_secs(entry: &CredentialEntry, now: Instant, limit: u32) -> Option<u64> {
+    let limit = limit as usize;
     if limit == 0 {
         return None;
     }
@@ -1607,29 +1926,13 @@ impl MultiTokenManager {
                 // 写盘时由 `persist_credentials` 重新填入。
                 let persisted_reason = cred.disabled_reason.take();
                 CredentialEntry {
-                    id,
-                    credentials: cred.clone(),
-                    failure_count: 0,
-                    total_failure_count: 0,
-                    refresh_failure_count: 0,
                     disabled: cred.disabled, // 从配置文件读取 disabled 状态
                     disabled_reason: if cred.disabled {
                         Some(DisabledReason::from_persisted(persisted_reason.as_deref()))
                     } else {
                         None
                     },
-                    success_count: 0,
-                    last_used_at: None,
-                    throttled_until: None,
-                    rate_limited_until: None,
-                    in_flight: 0,
-                    current_weight: 0,
-                    recent_requests: VecDeque::new(),
-                    account_throttle_hits: 0,
-                    account_throttle_window_start: None,
-                    self_heal_consecutive_rounds: 0,
-                    self_heal_total_count: 0,
-                    last_self_heal_at: None,
+                    ..CredentialEntry::new(id, cred.clone())
                 }
             })
             .collect();
@@ -1685,6 +1988,7 @@ impl MultiTokenManager {
         let throttle_min_hits = config.account_throttle_min_hits;
         let throttle_retry_delay_ms = config.account_throttle_retry_delay_ms;
         let throttle_hit_window_secs = config.account_throttle_hit_window_secs;
+        let throttle_protection = AccountThrottleSettings::from_config(&config);
         let suspended_ban_keywords = normalize_ban_keywords(&config.suspended_ban_keywords);
         let suspended_detection_enabled = config.suspended_detection_enabled;
         let self_heal_enabled = config.self_heal_enabled;
@@ -1729,6 +2033,33 @@ impl MultiTokenManager {
             account_throttle_min_hits: AtomicU32::new(throttle_min_hits),
             account_throttle_retry_delay_ms: AtomicU64::new(throttle_retry_delay_ms),
             account_throttle_hit_window_secs: AtomicU64::new(throttle_hit_window_secs),
+            account_throttle_skip_endpoint_fallback: AtomicBool::new(
+                throttle_protection.skip_endpoint_fallback,
+            ),
+            account_throttle_keep_state_on_success: AtomicBool::new(
+                throttle_protection.keep_state_on_success,
+            ),
+            account_rate_limit_escalation_enabled: AtomicBool::new(
+                throttle_protection.rate_limit_escalation_enabled,
+            ),
+            account_rate_limit_escalation_window_secs: AtomicU64::new(
+                throttle_protection.rate_limit_escalation_window_secs,
+            ),
+            account_rate_limit_cooldown_max_secs: AtomicU64::new(
+                throttle_protection.rate_limit_cooldown_max_secs,
+            ),
+            account_rate_limit_breaker_enabled: AtomicBool::new(
+                throttle_protection.rate_limit_breaker_enabled,
+            ),
+            account_rate_limit_breaker_hits: AtomicU32::new(
+                throttle_protection.rate_limit_breaker_hits,
+            ),
+            credential_warmup_enabled: AtomicBool::new(throttle_protection.warmup_enabled),
+            credential_warmup_hours: AtomicU64::new(throttle_protection.warmup_hours),
+            credential_warmup_rpm: AtomicU32::new(throttle_protection.warmup_rpm),
+            reject_image_count_exceeded: AtomicBool::new(
+                throttle_protection.reject_image_count_exceeded,
+            ),
             suspended_ban_keywords: Mutex::new(suspended_ban_keywords),
             suspended_detection_enabled: AtomicBool::new(suspended_detection_enabled),
             self_heal_enabled: AtomicBool::new(self_heal_enabled),
@@ -1904,7 +2235,7 @@ impl MultiTokenManager {
                     return false;
                 }
                 // RPM 滑动窗口：本账号最近 60s 请求数已达上限，跳过（与 throttled 同范式）
-                if is_rpm_exceeded(e, now) {
+                if self.entry_rpm_exceeded(e, now) {
                     return false;
                 }
                 true
@@ -2175,7 +2506,7 @@ impl MultiTokenManager {
                 && !e.throttled_until.map(|t| t > now).unwrap_or(false)
                 && !e.rate_limited_until.map(|t| t > now).unwrap_or(false)
                 && self.entry_matches_request(e, model, group)
-                && !is_rpm_exceeded(e, now)
+                && !self.entry_rpm_exceeded(e, now)
         })
     }
 
@@ -2191,6 +2522,28 @@ impl MultiTokenManager {
     ) -> bool {
         let support = self.cached_model_support(entry.id, model);
         credential_matches_request(&entry.credentials, support, model, group)
+    }
+
+    /// 预热配置；`credentialWarmupEnabled = false` 时返回不生效的配置。
+    fn rpm_warmup(&self) -> RpmWarmup {
+        if !self.credential_warmup_enabled.load(Ordering::Relaxed) {
+            return RpmWarmup { hours: 0, rpm: 0 };
+        }
+        RpmWarmup {
+            hours: self.credential_warmup_hours.load(Ordering::Relaxed),
+            rpm: self.credential_warmup_rpm.load(Ordering::Relaxed),
+        }
+    }
+
+    /// 凭据当前的有效 RPM 上限（0 = 不限速）：预热期内取 `min(rpmLimit, warmupRpm)`。
+    fn effective_rpm_limit(&self, entry: &CredentialEntry) -> u32 {
+        self.rpm_warmup()
+            .effective_limit(&entry.credentials, Utc::now())
+    }
+
+    /// 凭据最近 60 秒请求数是否已达有效 RPM 上限（含新凭据预热）。
+    fn entry_rpm_exceeded(&self, entry: &CredentialEntry, now: Instant) -> bool {
+        is_rpm_exceeded(entry, now, self.effective_rpm_limit(entry))
     }
 
     /// 查询逐凭据模型缓存对请求模型的判定
@@ -2428,7 +2781,7 @@ impl MultiTokenManager {
                     && !e.disabled
                     && !e.throttled_until.map(|t| t > now).unwrap_or(false)
                     && !e.rate_limited_until.map(|t| t > now).unwrap_or(false)
-                    && !is_rpm_exceeded(e, now)
+                    && !self.entry_rpm_exceeded(e, now)
                     && self.entry_matches_request(e, model, group)
             })
             .map(|e| (e.id, e.credentials.clone()));
@@ -2534,7 +2887,7 @@ impl MultiTokenManager {
                                 && !e.disabled
                                 && !e.throttled_until.map(|t| t > now).unwrap_or(false)
                                 && !e.rate_limited_until.map(|t| t > now).unwrap_or(false)
-                                && !is_rpm_exceeded(e, now)
+                                && !self.entry_rpm_exceeded(e, now)
                                 && self.entry_matches_request(e, model, group)
                         })
                         .map(|e| (e.id, e.credentials.clone()))
@@ -2645,7 +2998,7 @@ impl MultiTokenManager {
                 && !e.rate_limited_until.map(|t| t > now).unwrap_or(false)
                 && self.entry_matches_request(e, model, group)
         }) {
-            let wait = rpm_retry_after_secs(e, now)?;
+            let wait = rpm_retry_after_secs(e, now, self.effective_rpm_limit(e))?;
             earliest = Some(earliest.map_or(wait, |w| w.min(wait)));
         }
         earliest
@@ -3158,6 +3511,19 @@ impl MultiTokenManager {
     /// # Arguments
     /// * `id` - 凭据 ID（来自 CallContext）
     pub fn report_success(&self, id: u64) {
+        self.report_success_inner(id, None);
+    }
+
+    /// 同 [`Self::report_success`]，`sent_at` 为请求发往上游前的时刻。`keepThrottleStateOnSuccess`
+    /// 打开且发出后该凭据又收到账号级 429（并发在途请求）时，这次成功不提前结束冷却。
+    pub fn report_success_for_request(&self, id: u64, sent_at: Instant) {
+        self.report_success_inner(id, Some(sent_at));
+    }
+
+    fn report_success_inner(&self, id: u64, sent_at: Option<Instant>) {
+        let keep_state = self
+            .account_throttle_keep_state_on_success
+            .load(Ordering::Relaxed);
         {
             let mut entries = self.entries.lock();
             if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
@@ -3165,14 +3531,44 @@ impl MultiTokenManager {
                 entry.refresh_failure_count = 0;
                 entry.success_count += 1;
                 entry.last_used_at = Some(Utc::now().to_rfc3339());
-                // 成功 = 风控已解除，提前结束冷却
-                entry.throttled_until = None;
-                entry.rate_limited_until = None;
-                entry.account_throttle_hits = 0;
-                entry.account_throttle_window_start = None;
+                let throttled_after_send = keep_state
+                    && sent_at.is_some_and(|sent| {
+                        entry.last_account_throttle_at.is_some_and(|t| t > sent)
+                    });
+                if !throttled_after_send {
+                    // 成功 = 风控已解除，提前结束冷却
+                    entry.throttled_until = None;
+                    entry.rate_limited_until = None;
+                }
+                // keepThrottleStateOnSuccess 打开时命中计数按 hitWindowSecs 自然过期，不因成功清零，
+                // 「429、成功、429、成功」交替时也能累计到 minHits。
+                if !keep_state {
+                    entry.account_throttle_hits = 0;
+                    entry.account_throttle_window_start = None;
+                }
                 entry.clear_self_heal_streak();
                 tracing::debug!(
                     "凭据 #{} API 调用成功（累计 {} 次）",
+                    id,
+                    entry.success_count
+                );
+            }
+        }
+        self.save_stats_debounced();
+    }
+
+    /// 主端点账号级 429 之后、备用端点成功（`keepThrottleStateOnSuccess` 打开时调用）。
+    ///
+    /// 只累计成功次数与最近使用时间，不清冷却、命中计数与窗口，也不重置失败计数：
+    /// 备用端点与主端点共享账号级限流，一次备用成功不说明该账号已恢复。
+    pub fn report_success_after_throttle(&self, id: u64) {
+        {
+            let mut entries = self.entries.lock();
+            if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+                entry.success_count += 1;
+                entry.last_used_at = Some(Utc::now().to_rfc3339());
+                tracing::debug!(
+                    "凭据 #{} 主端点账号级 429 后备用端点成功（累计 {} 次），限流状态保持",
                     id,
                     entry.success_count
                 );
@@ -3457,6 +3853,7 @@ impl MultiTokenManager {
 
     /// 获取管理器状态快照（用于 Admin API）
     pub fn snapshot(&self) -> ManagerSnapshot {
+        let escalation_window = self.effective_escalation_window();
         let entries = self.entries.lock();
         let current_id = *self.current_id.lock();
         let now = Instant::now();
@@ -3547,6 +3944,8 @@ impl MultiTokenManager {
                         .map(|d| d.as_secs())
                         .filter(|s| *s > 0),
                     rate_limited_remaining_ms: cooldown_remaining_ms(e.rate_limited_until, now),
+                    rate_limit_429_last_10m: e.rate_limit_429_count(now),
+                    rate_limit_strikes: e.effective_rate_limit_strikes(now, escalation_window),
                     endpoint: e.credentials.endpoint.clone(),
                     groups: e.credentials.groups.clone(),
                     source_channel: e.credentials.source_channel.clone(),
@@ -3575,8 +3974,7 @@ impl MultiTokenManager {
                 entry.disabled_reason = None;
                 entry.throttled_until = None;
                 entry.rate_limited_until = None;
-                entry.account_throttle_hits = 0;
-                entry.account_throttle_window_start = None;
+                entry.clear_account_throttle_state();
                 entry.clear_self_heal_streak();
             } else {
                 entry.disabled_reason = Some(DisabledReason::Manual);
@@ -3800,67 +4198,182 @@ impl MultiTokenManager {
         true
     }
 
-    /// 标记凭据进入临时冷却期（账号级 429 触发）
+    /// 生效的逐级窗口；`rateLimitEscalationEnabled = false` 时为 0（不逐级）。
+    fn effective_escalation_window(&self) -> StdDuration {
+        if !self
+            .account_rate_limit_escalation_enabled
+            .load(Ordering::Relaxed)
+        {
+            return StdDuration::ZERO;
+        }
+        StdDuration::from_secs(self.get_account_rate_limit_escalation_window_secs())
+    }
+
+    /// 生效的熔断阈值；`rateLimitBreakerEnabled = false` 时为 0（不熔断）。
+    fn effective_breaker_hits(&self) -> u32 {
+        if !self
+            .account_rate_limit_breaker_enabled
+            .load(Ordering::Relaxed)
+        {
+            return 0;
+        }
+        self.get_account_rate_limit_breaker_hits()
+    }
+
+    /// 记录一次账号级 429（端点降级与冷却之前调用），返回是否达到速率类熔断阈值（熔断关闭时恒为 false）。
+    ///
+    /// 只记数，不改变调度；是否据此冷却由调用方结合 `accountThrottleFailover` 决定。
+    pub fn observe_account_throttle(&self, id: u64, kind: AccountThrottleKind) -> bool {
+        self.observe_account_throttle_at(id, kind, Instant::now())
+    }
+
+    fn observe_account_throttle_at(&self, id: u64, kind: AccountThrottleKind, now: Instant) -> bool {
+        let breaker_hits = self.effective_breaker_hits();
+        let window = self.effective_escalation_window();
+        let mut entries = self.entries.lock();
+        let Some(entry) = entries.iter_mut().find(|e| e.id == id) else {
+            return false;
+        };
+        entry.last_account_throttle_at = Some(entry.last_account_throttle_at.map_or(now, |t| t.max(now)));
+        if kind != AccountThrottleKind::RateLimit {
+            return false;
+        }
+        if entry.effective_rate_limit_strikes(now, window) == 0 {
+            entry.rate_limit_strikes = 0;
+        }
+        entry.last_rate_limit_429_at = Some(now);
+        entry.prune_rate_limit_429s(now);
+        if entry.rate_limit_429s.len() >= RATE_LIMIT_429_HISTORY_CAP {
+            entry.rate_limit_429s.pop_front();
+        }
+        entry.rate_limit_429s.push_back(now);
+        breaker_hits > 0 && entry.rate_limit_429s.len() as u32 >= breaker_hits
+    }
+
+    /// 标记凭据进入临时冷却期（账号级 429 触发），并在同一锁临界区内统计当前请求范围的剩余凭据。
     ///
     /// 与 `report_failure` 不同：不计入永久禁用，到期自动恢复，当前凭据先冷却、
-    /// 故障转移到其它凭据。风控（suspicious activity）记入 `throttled_until`；
-    /// 速率类限流记入 `rate_limited_until`，两者在面板上分开显示。
+    /// 故障转移到其它凭据。风控（suspicious activity）记入 `throttled_until`，按
+    /// `cooldownSecs` 冷却；速率类限流记入 `rate_limited_until`，两者在面板上分开显示。
     ///
-    /// 标记凭据冷却，并在同一锁临界区内返回当前请求范围的剩余凭据数。
+    /// 逐级打开时只有从非冷却状态进入速率冷却才加级，冷却中陆续返回的并发 429 不加级；
+    /// `breaker = true` 时至少冷却 `cooldownSecs`。
     pub fn report_account_throttled_for_request(
         &self,
         id: u64,
         kind: AccountThrottleKind,
-        cooldown: StdDuration,
+        breaker: bool,
         model: Option<&str>,
         group: Option<&str>,
-    ) -> usize {
-        let now = Instant::now();
-        {
-            let mut entries = self.entries.lock();
-            if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
-                let until = now + cooldown;
-                let slot = match kind {
-                    AccountThrottleKind::RiskControl => &mut entry.throttled_until,
-                    AccountThrottleKind::RateLimit => &mut entry.rate_limited_until,
-                };
-                // 取较晚的到期时间（多次触发时延长冷却）
-                *slot = Some(match *slot {
-                    Some(prev) if prev > until => prev,
-                    _ => until,
-                });
-                // 计入累计失败（账号级 429 不动连续 failure_count，避免冷却结束后误禁用）
-                entry.total_failure_count += 1;
-                match kind {
-                    AccountThrottleKind::RiskControl => tracing::warn!(
-                        "凭据 #{} 触发账号级风控，冷却 {} 秒",
-                        id,
-                        cooldown.as_secs()
-                    ),
-                    AccountThrottleKind::RateLimit => tracing::warn!(
-                        "凭据 #{} 触发账号级速率限流，冷却 {} 秒",
-                        id,
-                        cooldown.as_secs()
-                    ),
+    ) -> AccountThrottleReport {
+        self.report_account_throttled_at(id, kind, breaker, model, group, Instant::now())
+    }
+
+    fn report_account_throttled_at(
+        &self,
+        id: u64,
+        kind: AccountThrottleKind,
+        breaker: bool,
+        model: Option<&str>,
+        group: Option<&str>,
+        now: Instant,
+    ) -> AccountThrottleReport {
+        let base = self.account_throttle_cooldown(kind);
+        let risk_cooldown = self.account_throttle_cooldown(AccountThrottleKind::RiskControl);
+        let window = self.effective_escalation_window();
+        let max_secs = self.get_account_rate_limit_cooldown_max_secs();
+        // 逐级或熔断会让单个凭据冷却远长于其它凭据，此时 Retry-After 改按作用域内最早恢复时间算。
+        let earliest_recovery_enabled = !window.is_zero()
+            || self
+                .account_rate_limit_breaker_enabled
+                .load(Ordering::Relaxed);
+        let mut entries = self.entries.lock();
+        let mut cooldown = base;
+        let mut strikes = 0;
+        if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+            if kind == AccountThrottleKind::RateLimit {
+                if !window.is_zero() {
+                    let cooling = entry.rate_limited_until.is_some_and(|t| t > now);
+                    strikes = entry.effective_rate_limit_strikes(now, window);
+                    if !cooling {
+                        strikes = strikes.saturating_add(1);
+                    }
+                    strikes = strikes.max(1);
+                    entry.rate_limit_strikes = strikes;
+                    cooldown = escalated_rate_limit_cooldown(base, strikes, max_secs);
+                }
+                if breaker {
+                    cooldown = cooldown.max(risk_cooldown);
                 }
             }
+            let until = now + cooldown;
+            let slot = match kind {
+                AccountThrottleKind::RiskControl => &mut entry.throttled_until,
+                AccountThrottleKind::RateLimit => &mut entry.rate_limited_until,
+            };
+            // 取较晚的到期时间（多次触发时延长冷却）
+            *slot = Some(match *slot {
+                Some(prev) if prev > until => prev,
+                _ => until,
+            });
+            entry.last_account_throttle_at =
+                Some(entry.last_account_throttle_at.map_or(now, |t| t.max(now)));
+            // 计入累计失败（账号级 429 不动连续 failure_count，避免冷却结束后误禁用）
+            entry.total_failure_count += 1;
+            match (kind, breaker) {
+                (AccountThrottleKind::RiskControl, _) => tracing::warn!(
+                    "凭据 #{} 触发账号级风控，冷却 {} 秒",
+                    id,
+                    cooldown.as_secs()
+                ),
+                (AccountThrottleKind::RateLimit, true) => tracing::warn!(
+                    "凭据 #{} 10 分钟内速率类 429 达到熔断阈值 {}，熔断冷却 {} 秒",
+                    id,
+                    self.get_account_rate_limit_breaker_hits(),
+                    cooldown.as_secs()
+                ),
+                (AccountThrottleKind::RateLimit, false) if strikes > 0 => tracing::warn!(
+                    "凭据 #{} 触发账号级速率限流（第 {} 级），冷却 {} 秒",
+                    id,
+                    strikes,
+                    cooldown.as_secs()
+                ),
+                (AccountThrottleKind::RateLimit, false) => tracing::warn!(
+                    "凭据 #{} 触发账号级速率限流，冷却 {} 秒",
+                    id,
+                    cooldown.as_secs()
+                ),
+            }
+        }
 
-            let throttled_now = Instant::now();
-            entries
-                .iter()
-                .filter(|e| {
-                    !e.disabled
-                        && !e
-                            .throttled_until
-                            .map(|t| t > throttled_now)
-                            .unwrap_or(false)
-                        && !e
-                            .rate_limited_until
-                            .map(|t| t > throttled_now)
-                            .unwrap_or(false)
-                        && self.entry_matches_request(e, model, group)
-                })
-                .count()
+        let mut remaining = 0;
+        let mut earliest_recovery: Option<StdDuration> = None;
+        for e in entries
+            .iter()
+            .filter(|e| !e.disabled && self.entry_matches_request(e, model, group))
+        {
+            let cooling_until = [e.throttled_until, e.rate_limited_until]
+                .into_iter()
+                .flatten()
+                .filter(|t| *t > now)
+                .max();
+            match cooling_until {
+                None => remaining += 1,
+                Some(t) => {
+                    let wait = t.saturating_duration_since(now);
+                    earliest_recovery = Some(earliest_recovery.map_or(wait, |w| w.min(wait)));
+                }
+            }
+        }
+        let retry_after = match earliest_recovery {
+            Some(w) if earliest_recovery_enabled => w.min(cooldown),
+            _ => cooldown,
+        };
+        AccountThrottleReport {
+            remaining,
+            cooldown,
+            strikes,
+            retry_after_secs: ceil_secs(retry_after).max(1),
         }
     }
 
@@ -4623,25 +5136,8 @@ impl MultiTokenManager {
                 .unwrap_or(0);
 
             entries.push(CredentialEntry {
-                id: new_id,
-                credentials: validated_cred,
-                failure_count: 0,
-                total_failure_count: 0,
-                refresh_failure_count: 0,
-                disabled: false,
-                disabled_reason: None,
                 success_count: baseline_success,
-                last_used_at: None,
-                throttled_until: None,
-                rate_limited_until: None,
-                in_flight: 0,
-                current_weight: 0,
-                recent_requests: VecDeque::new(),
-                account_throttle_hits: 0,
-                account_throttle_window_start: None,
-                self_heal_consecutive_rounds: 0,
-                self_heal_total_count: 0,
-                last_self_heal_at: None,
+                ..CredentialEntry::new(new_id, validated_cred)
             });
         }
 
@@ -5241,6 +5737,39 @@ impl MultiTokenManager {
         self.account_throttle_hit_window_secs.load(Ordering::Relaxed)
     }
 
+    /// 账号级 429 是否跳过端点降级链（默认 false = 仍走降级链）
+    pub fn get_account_throttle_skip_endpoint_fallback(&self) -> bool {
+        self.account_throttle_skip_endpoint_fallback
+            .load(Ordering::Relaxed)
+    }
+
+    /// 成功是否保留账号级限流状态（默认 false）
+    pub fn get_account_throttle_keep_state_on_success(&self) -> bool {
+        self.account_throttle_keep_state_on_success
+            .load(Ordering::Relaxed)
+    }
+
+    /// `IMAGE_COUNT_EXCEEDED` 是否直接返回 400（默认 false）
+    pub fn reject_image_count_exceeded(&self) -> bool {
+        self.reject_image_count_exceeded.load(Ordering::Relaxed)
+    }
+
+    /// 速率类冷却逐级窗口秒数（Admin API）
+    pub fn get_account_rate_limit_escalation_window_secs(&self) -> u64 {
+        self.account_rate_limit_escalation_window_secs
+            .load(Ordering::Relaxed)
+    }
+
+    /// 速率类逐级冷却上限秒数（Admin API）
+    pub fn get_account_rate_limit_cooldown_max_secs(&self) -> u64 {
+        self.account_rate_limit_cooldown_max_secs.load(Ordering::Relaxed)
+    }
+
+    /// 10 分钟速率类 429 熔断阈值（Admin API；是否生效看 `rateLimitBreakerEnabled`）
+    pub fn get_account_rate_limit_breaker_hits(&self) -> u32 {
+        self.account_rate_limit_breaker_hits.load(Ordering::Relaxed)
+    }
+
     /// 非账号级 429 是否在网关内重试。
     pub fn model_api_429_retry_enabled(&self) -> bool {
         self.model_api_429_retry_enabled.load(Ordering::Relaxed)
@@ -5489,18 +6018,38 @@ impl MultiTokenManager {
         {
             anyhow::bail!("命中窗口必须在 1..=3600 秒内: {}", secs);
         }
+        if let Some(secs) = update.rate_limit_escalation_window_secs
+            && !(1..=86_400).contains(&secs)
+        {
+            anyhow::bail!("逐级冷却窗口必须在 1..=86400 秒内: {}", secs);
+        }
+        if let Some(secs) = update.rate_limit_cooldown_max_secs
+            && !(1..=86_400).contains(&secs)
+        {
+            anyhow::bail!("逐级冷却上限必须在 1..=86400 秒内: {}", secs);
+        }
+        if let Some(hits) = update.rate_limit_breaker_hits
+            && !(1..=RATE_LIMIT_429_HISTORY_CAP as u32).contains(&hits)
+        {
+            anyhow::bail!(
+                "熔断阈值必须在 1..={} 内: {}",
+                RATE_LIMIT_429_HISTORY_CAP,
+                hits
+            );
+        }
+        if let Some(hours) = update.warmup_hours
+            && !(1..=720).contains(&hours)
+        {
+            anyhow::bail!("预热时长必须在 1..=720 小时内: {}", hours);
+        }
+        if let Some(rpm) = update.warmup_rpm
+            && !(1..=100_000).contains(&rpm)
+        {
+            anyhow::bail!("预热 RPM 必须在 1..=100000 内: {}", rpm);
+        }
 
         let prev = self.account_throttle_settings();
-        let next = AccountThrottleSettings {
-            failover: update.failover.unwrap_or(prev.failover),
-            cooldown_secs: update.cooldown_secs.unwrap_or(prev.cooldown_secs),
-            rate_limit_cooldown_secs: update
-                .rate_limit_cooldown_secs
-                .unwrap_or(prev.rate_limit_cooldown_secs),
-            min_hits: update.min_hits.unwrap_or(prev.min_hits),
-            retry_delay_ms: update.retry_delay_ms.unwrap_or(prev.retry_delay_ms),
-            hit_window_secs: update.hit_window_secs.unwrap_or(prev.hit_window_secs),
-        };
+        let next = prev.merged(update);
         if next == prev {
             return Ok(());
         }
@@ -5520,10 +6069,26 @@ impl MultiTokenManager {
             next.retry_delay_ms,
             next.hit_window_secs
         );
+        tracing::info!(
+            "账号级 429 保护开关: skip_endpoint_fallback={}, keep_state_on_success={}, escalation={}（窗口 {}s，上限 {}s）, breaker={}（阈值 {}）, warmup={}（{}h / {} RPM）, reject_image_count_exceeded={}",
+            next.skip_endpoint_fallback,
+            next.keep_state_on_success,
+            next.rate_limit_escalation_enabled,
+            next.rate_limit_escalation_window_secs,
+            next.rate_limit_cooldown_max_secs,
+            next.rate_limit_breaker_enabled,
+            next.rate_limit_breaker_hits,
+            next.warmup_enabled,
+            next.warmup_hours,
+            next.warmup_rpm,
+            next.reject_image_count_exceeded
+        );
         Ok(())
     }
 
-    fn account_throttle_settings(&self) -> AccountThrottleSettings {
+    /// 当前生效的账号级风控配置（Admin API）
+    pub fn account_throttle_settings(&self) -> AccountThrottleSettings {
+        let load = |b: &AtomicBool| b.load(Ordering::Relaxed);
         AccountThrottleSettings {
             failover: self.get_account_throttle_failover(),
             cooldown_secs: self.get_account_throttle_cooldown_secs(),
@@ -5531,22 +6096,52 @@ impl MultiTokenManager {
             min_hits: self.get_account_throttle_min_hits(),
             retry_delay_ms: self.get_account_throttle_retry_delay_ms(),
             hit_window_secs: self.get_account_throttle_hit_window_secs(),
+            skip_endpoint_fallback: load(&self.account_throttle_skip_endpoint_fallback),
+            keep_state_on_success: load(&self.account_throttle_keep_state_on_success),
+            rate_limit_escalation_enabled: load(&self.account_rate_limit_escalation_enabled),
+            rate_limit_escalation_window_secs: self.get_account_rate_limit_escalation_window_secs(),
+            rate_limit_cooldown_max_secs: self.get_account_rate_limit_cooldown_max_secs(),
+            rate_limit_breaker_enabled: load(&self.account_rate_limit_breaker_enabled),
+            rate_limit_breaker_hits: self.get_account_rate_limit_breaker_hits(),
+            warmup_enabled: load(&self.credential_warmup_enabled),
+            warmup_hours: self.credential_warmup_hours.load(Ordering::Relaxed),
+            warmup_rpm: self.credential_warmup_rpm.load(Ordering::Relaxed),
+            reject_image_count_exceeded: load(&self.reject_image_count_exceeded),
         }
     }
 
-    fn store_account_throttle_settings(&self, settings: AccountThrottleSettings) {
-        self.account_throttle_failover
-            .store(settings.failover, Ordering::Relaxed);
+    fn store_account_throttle_settings(&self, s: AccountThrottleSettings) {
+        let store = |b: &AtomicBool, v: bool| b.store(v, Ordering::Relaxed);
+        store(&self.account_throttle_failover, s.failover);
         self.account_throttle_cooldown_secs
-            .store(settings.cooldown_secs, Ordering::Relaxed);
+            .store(s.cooldown_secs, Ordering::Relaxed);
         self.account_rate_limit_cooldown_secs
-            .store(settings.rate_limit_cooldown_secs, Ordering::Relaxed);
+            .store(s.rate_limit_cooldown_secs, Ordering::Relaxed);
         self.account_throttle_min_hits
-            .store(settings.min_hits, Ordering::Relaxed);
+            .store(s.min_hits, Ordering::Relaxed);
         self.account_throttle_retry_delay_ms
-            .store(settings.retry_delay_ms, Ordering::Relaxed);
+            .store(s.retry_delay_ms, Ordering::Relaxed);
         self.account_throttle_hit_window_secs
-            .store(settings.hit_window_secs, Ordering::Relaxed);
+            .store(s.hit_window_secs, Ordering::Relaxed);
+        store(&self.account_throttle_skip_endpoint_fallback, s.skip_endpoint_fallback);
+        store(&self.account_throttle_keep_state_on_success, s.keep_state_on_success);
+        store(
+            &self.account_rate_limit_escalation_enabled,
+            s.rate_limit_escalation_enabled,
+        );
+        self.account_rate_limit_escalation_window_secs
+            .store(s.rate_limit_escalation_window_secs, Ordering::Relaxed);
+        self.account_rate_limit_cooldown_max_secs
+            .store(s.rate_limit_cooldown_max_secs, Ordering::Relaxed);
+        store(&self.account_rate_limit_breaker_enabled, s.rate_limit_breaker_enabled);
+        self.account_rate_limit_breaker_hits
+            .store(s.rate_limit_breaker_hits, Ordering::Relaxed);
+        store(&self.credential_warmup_enabled, s.warmup_enabled);
+        self.credential_warmup_hours
+            .store(s.warmup_hours, Ordering::Relaxed);
+        self.credential_warmup_rpm
+            .store(s.warmup_rpm, Ordering::Relaxed);
+        store(&self.reject_image_count_exceeded, s.reject_image_count_exceeded);
     }
 
     fn persist_account_throttle_config(&self, settings: AccountThrottleSettings) -> anyhow::Result<()> {
@@ -5562,12 +6157,7 @@ impl MultiTokenManager {
 
         let mut config = Config::load(&config_path)
             .with_context(|| format!("重新加载配置失败: {}", config_path.display()))?;
-        config.account_throttle_failover = settings.failover;
-        config.account_throttle_cooldown_secs = settings.cooldown_secs;
-        config.account_rate_limit_cooldown_secs = settings.rate_limit_cooldown_secs;
-        config.account_throttle_min_hits = settings.min_hits;
-        config.account_throttle_retry_delay_ms = settings.retry_delay_ms;
-        config.account_throttle_hit_window_secs = settings.hit_window_secs;
+        settings.apply_to_config(&mut config);
         config
             .save()
             .with_context(|| format!("持久化账号级风控配置失败: {}", config_path.display()))?;
@@ -6315,7 +6905,7 @@ mod tests {
         {
             let entries = manager.entries.lock();
             let e = entries.iter().find(|e| e.id == 1).unwrap();
-            assert!(!is_rpm_exceeded(e, now), "9 条未达上限");
+            assert!(!is_rpm_exceeded(e, now, e.credentials.rpm_limit), "9 条未达上限");
         }
         {
             let mut entries = manager.entries.lock();
@@ -6329,7 +6919,7 @@ mod tests {
         {
             let entries = manager.entries.lock();
             let e = entries.iter().find(|e| e.id == 1).unwrap();
-            assert!(is_rpm_exceeded(e, now), "10 条达上限");
+            assert!(is_rpm_exceeded(e, now, e.credentials.rpm_limit), "10 条达上限");
         }
 
         // limit=0：不限速，塞 1000 条仍不超
@@ -6344,7 +6934,7 @@ mod tests {
         {
             let entries = manager.entries.lock();
             let e = entries.iter().find(|e| e.id == 1).unwrap();
-            assert!(!is_rpm_exceeded(e, now), "rpm_limit=0 不限速");
+            assert!(!is_rpm_exceeded(e, now, e.credentials.rpm_limit), "rpm_limit=0 不限速");
         }
     }
 
@@ -7622,13 +8212,15 @@ mod tests {
         );
         // g1 的唯一凭据进入冷却后，即使全局还有 g2，g1 也必须视为无可用账号。
         assert_eq!(
-            manager.report_account_throttled_for_request(
-                1,
-                AccountThrottleKind::RiskControl,
-                StdDuration::from_secs(60),
-                None,
-                Some("g1"),
-            ),
+            manager
+                .report_account_throttled_for_request(
+                    1,
+                    AccountThrottleKind::RiskControl,
+                    false,
+                    None,
+                    Some("g1"),
+                )
+                .remaining,
             0
         );
         assert!(manager.select_next_credential(None, Some("g1")).is_none());
@@ -7848,12 +8440,439 @@ mod tests {
         assert_eq!(manager.record_account_throttle_hit(1), (1, true));
     }
 
+    /// 默认（keepThrottleStateOnSuccess 关闭）：成功清零命中计数，与引入前一致。
     #[test]
-    fn account_throttle_hits_reset_on_success() {
+    fn account_throttle_hits_reset_on_success_by_default() {
         let manager = manager_with_config(serde_json::json!({"accountThrottleMinHits": 2}), &[1]);
         assert_eq!(manager.record_account_throttle_hit(1), (1, false));
         manager.report_success(1);
         assert_eq!(manager.record_account_throttle_hit(1), (1, false));
+        manager.report_success_for_request(1, Instant::now());
+        assert_eq!(manager.record_account_throttle_hit(1), (1, false));
+    }
+
+    /// keepThrottleStateOnSuccess：「429、成功、429、成功……」交替时命中计数不因成功清零，窗口内累计到 minHits 即冷却。
+    #[test]
+    fn account_throttle_hits_accumulate_across_successes() {
+        let manager = manager_with_config(
+            serde_json::json!({
+                "accountThrottleMinHits": 3,
+                "accountThrottleHitWindowSecs": 60,
+                "accountThrottleKeepStateOnSuccess": true
+            }),
+            &[1],
+        );
+        assert_eq!(manager.record_account_throttle_hit(1), (1, false));
+        manager.report_success(1);
+        assert_eq!(manager.record_account_throttle_hit(1), (2, false));
+        manager.report_success_for_request(1, Instant::now());
+        assert_eq!(manager.record_account_throttle_hit(1), (3, true));
+    }
+
+    fn rate_limit_cooldown_secs(manager: &MultiTokenManager, id: u64, now: Instant) -> u64 {
+        manager
+            .report_account_throttled_at(id, AccountThrottleKind::RateLimit, false, None, None, now)
+            .cooldown
+            .as_secs()
+    }
+
+    /// 速率类冷却逐级加长：30 → 60 → 120s；上次冷却结束后 30 分钟无 429 回到 30s。
+    #[test]
+    fn rate_limit_cooldown_escalates_and_resets_after_quiet_window() {
+        let manager = manager_with_config(
+            serde_json::json!({
+                "accountRateLimitEscalationEnabled": true,
+                "accountRateLimitCooldownSecs": 30,
+                "accountRateLimitEscalationWindowSecs": 1800,
+                "accountRateLimitCooldownMaxSecs": 1800
+            }),
+            &[1, 2],
+        );
+        let rate = AccountThrottleKind::RateLimit;
+        let t0 = Instant::now();
+        manager.observe_account_throttle_at(1, rate, t0);
+        assert_eq!(rate_limit_cooldown_secs(&manager, 1, t0), 30);
+
+        // 冷却中并发返回的 429 不加级
+        let t_in_cooldown = t0 + StdDuration::from_secs(5);
+        manager.observe_account_throttle_at(1, rate, t_in_cooldown);
+        assert_eq!(rate_limit_cooldown_secs(&manager, 1, t_in_cooldown), 30);
+
+        // 冷却结束后再次 429：第 2 级 60s
+        let t1 = t0 + StdDuration::from_secs(40);
+        manager.observe_account_throttle_at(1, rate, t1);
+        assert_eq!(rate_limit_cooldown_secs(&manager, 1, t1), 60);
+
+        // 第 3 级 120s
+        let t2 = t1 + StdDuration::from_secs(70);
+        manager.observe_account_throttle_at(1, rate, t2);
+        assert_eq!(rate_limit_cooldown_secs(&manager, 1, t2), 120);
+
+        // 第 3 级冷却（t2 + 120s）结束后 30 分钟内无 429：清零，回到 30s
+        let t3 = t2 + StdDuration::from_secs(120 + 1800 + 1);
+        manager.observe_account_throttle_at(1, rate, t3);
+        assert_eq!(rate_limit_cooldown_secs(&manager, 1, t3), 30);
+    }
+
+    #[test]
+    fn rate_limit_cooldown_caps_at_max_and_can_be_disabled() {
+        let manager = manager_with_config(
+            serde_json::json!({
+                "accountRateLimitEscalationEnabled": true,
+                "accountRateLimitCooldownSecs": 300,
+                "accountRateLimitEscalationWindowSecs": 1800,
+                "accountRateLimitCooldownMaxSecs": 1000
+            }),
+            &[1, 2],
+        );
+        let rate = AccountThrottleKind::RateLimit;
+        let mut t = Instant::now();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            manager.observe_account_throttle_at(1, rate, t);
+            let secs = rate_limit_cooldown_secs(&manager, 1, t);
+            seen.push(secs);
+            t += StdDuration::from_secs(secs + 1);
+        }
+        assert_eq!(seen, vec![300, 600, 1000, 1000]);
+
+        // 关闭逐级：每次都按基础冷却
+        manager
+            .set_account_throttle_config(AccountThrottleUpdate {
+                rate_limit_escalation_enabled: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        for _ in 0..3 {
+            manager.observe_account_throttle_at(2, rate, t);
+            let secs = rate_limit_cooldown_secs(&manager, 2, t);
+            assert_eq!(secs, 300);
+            t += StdDuration::from_secs(secs + 1);
+        }
+    }
+
+    /// 10 分钟内 30 次速率类 429：第 30 次触发熔断，冷却取 cooldownSecs；窗口滑出后不再熔断。
+    #[test]
+    fn rate_limit_breaker_trips_at_threshold_within_ten_minutes() {
+        let manager = manager_with_config(
+            serde_json::json!({
+                "accountRateLimitBreakerEnabled": true,
+                "accountRateLimitBreakerHits": 30,
+                "accountThrottleCooldownSecs": 1800,
+                "accountRateLimitCooldownSecs": 30
+            }),
+            &[1, 2],
+        );
+        let rate = AccountThrottleKind::RateLimit;
+        let t0 = Instant::now();
+        for i in 0..29 {
+            let t = t0 + StdDuration::from_secs(i * 20);
+            assert!(!manager.observe_account_throttle_at(1, rate, t), "第 {} 次不应熔断", i + 1);
+        }
+        let t30 = t0 + StdDuration::from_secs(29 * 20);
+        assert!(manager.observe_account_throttle_at(1, rate, t30), "第 30 次应熔断");
+        let report =
+            manager.report_account_throttled_at(1, rate, true, None, None, t30);
+        assert_eq!(report.cooldown.as_secs(), 1800);
+        assert_eq!(report.remaining, 1);
+
+        // 风控类 429 不计入速率熔断
+        assert!(!manager.observe_account_throttle_at(2, AccountThrottleKind::RiskControl, t30));
+
+        // 之前的 30 次全部滑出 10 分钟窗口后，新的一次 429 不再熔断
+        let later = t0 + StdDuration::from_secs(29 * 20 + 700);
+        assert!(!manager.observe_account_throttle_at(1, rate, later));
+
+        // 关闭熔断
+        manager
+            .set_account_throttle_config(AccountThrottleUpdate {
+                rate_limit_breaker_enabled: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        for i in 0..50 {
+            assert!(!manager.observe_account_throttle_at(2, rate, later + StdDuration::from_secs(i)));
+        }
+    }
+
+    /// 熔断计数与逐级次数在 GET /credentials 快照中可见。
+    #[test]
+    fn snapshot_exposes_rate_limit_counters() {
+        let manager = manager_with_config(
+            serde_json::json!({"accountRateLimitEscalationEnabled": true}),
+            &[1],
+        );
+        for _ in 0..3 {
+            manager.observe_account_throttle(1, AccountThrottleKind::RateLimit);
+        }
+        manager.report_account_throttled_for_request(1, AccountThrottleKind::RateLimit, false, None, None);
+        let entry = manager.snapshot().entries.into_iter().find(|e| e.id == 1).unwrap();
+        assert_eq!(entry.rate_limit_429_last_10m, 3);
+        assert_eq!(entry.rate_limit_strikes, 1);
+        assert!(entry.rate_limited_remaining_ms.is_some());
+
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(json["rateLimit429Last10m"], 3);
+        assert_eq!(json["rateLimitStrikes"], 1);
+
+        // 手动启用清空计数
+        manager.set_disabled(1, false).unwrap();
+        let entry = manager.snapshot().entries.into_iter().find(|e| e.id == 1).unwrap();
+        assert_eq!(entry.rate_limit_429_last_10m, 0);
+        assert_eq!(entry.rate_limit_strikes, 0);
+    }
+
+    /// 请求发出后同凭据又出现账号级 429（并发在途请求先 429），这次成功不解除冷却；
+    /// 429 之后才发出的请求成功则照常解除。
+    #[test]
+    fn success_sent_before_account_429_keeps_cooldown() {
+        let manager = manager_with_config(
+            serde_json::json!({"accountThrottleKeepStateOnSuccess": true}),
+            &[1, 2],
+        );
+        let sent_before = Instant::now();
+        std::thread::sleep(StdDuration::from_millis(5));
+        manager.observe_account_throttle(1, AccountThrottleKind::RateLimit);
+        manager.report_account_throttled_for_request(1, AccountThrottleKind::RateLimit, false, None, None);
+
+        manager.report_success_for_request(1, sent_before);
+        let entry = manager.snapshot().entries.into_iter().find(|e| e.id == 1).unwrap();
+        assert!(entry.rate_limited_remaining_ms.is_some(), "在途请求的成功不应解除冷却");
+
+        manager.report_success_after_throttle(1);
+        let entry = manager.snapshot().entries.into_iter().find(|e| e.id == 1).unwrap();
+        assert!(entry.rate_limited_remaining_ms.is_some(), "备用端点成功不应解除冷却");
+        assert_eq!(entry.success_count, 2);
+
+        std::thread::sleep(StdDuration::from_millis(5));
+        manager.report_success_for_request(1, Instant::now());
+        let entry = manager.snapshot().entries.into_iter().find(|e| e.id == 1).unwrap();
+        assert_eq!(entry.rate_limited_remaining_ms, None);
+    }
+
+    fn warmup_cred(id: u64, rpm_limit: u32, age_hours: i64) -> KiroCredentials {
+        let mut cred = api_key_credential(id);
+        cred.rpm_limit = rpm_limit;
+        cred.created_at = Some((Utc::now() - Duration::hours(age_hours)).to_rfc3339());
+        cred
+    }
+
+    /// 新凭据（createdAt 不足 48h）有效 RPM 为 min(rpmLimit, 20)；48h 后恢复 rpmLimit。
+    #[test]
+    fn new_credential_warmup_caps_rpm_until_48h() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "credentialWarmupEnabled": true,
+            "credentialWarmupHours": 48,
+            "credentialWarmupRpm": 20,
+            "loadBalancingMode": "priority"
+        }))
+        .unwrap();
+        let mut legacy = api_key_credential(4);
+        legacy.rpm_limit = 60;
+        legacy.created_at = None;
+        let manager = MultiTokenManager::new(
+            config,
+            vec![
+                warmup_cred(1, 60, 0),
+                warmup_cred(2, 60, 49),
+                warmup_cred(3, 0, 1),
+                legacy,
+            ],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        for _ in 0..20 {
+            manager.record_request(1);
+            manager.record_request(2);
+            manager.record_request(3);
+            manager.record_request(4);
+        }
+        let only = |id: u64| -> HashSet<u64> { [1, 2, 3, 4].into_iter().filter(|x| *x != id).collect() };
+        // 预热中：20 条即达限
+        assert!(manager.select_next_credential_excluding(None, None, &only(1)).is_none());
+        // 配置为不限速（0）的新凭据按预热 RPM 限速
+        assert!(manager.select_next_credential_excluding(None, None, &only(3)).is_none());
+        // 已过 48h、以及缺少 createdAt 的旧凭据按 rpmLimit=60
+        assert_eq!(
+            manager.select_next_credential_excluding(None, None, &only(2)).map(|(id, _)| id),
+            Some(2)
+        );
+        assert_eq!(
+            manager.select_next_credential_excluding(None, None, &only(4)).map(|(id, _)| id),
+            Some(4)
+        );
+
+        // 模拟时间流逝：把凭据 #1 的 createdAt 改到 48h 前，立即恢复 rpmLimit
+        manager
+            .entries
+            .lock()
+            .iter_mut()
+            .find(|e| e.id == 1)
+            .unwrap()
+            .credentials
+            .created_at = Some((Utc::now() - Duration::hours(48)).to_rfc3339());
+        assert_eq!(
+            manager.select_next_credential_excluding(None, None, &only(1)).map(|(id, _)| id),
+            Some(1)
+        );
+
+        // 关闭预热后 #1 / #3 恢复 rpmLimit（#3 不限速）
+        manager
+            .set_account_throttle_config(AccountThrottleUpdate {
+                warmup_enabled: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            manager.select_next_credential_excluding(None, None, &only(3)).map(|(id, _)| id),
+            Some(3)
+        );
+    }
+
+    /// 预热凭据打满 RPM 时，选号阶段返回本地限流 429 + Retry-After（不是「凭据已禁用」）。
+    #[tokio::test]
+    async fn warmup_rpm_exhaustion_returns_local_rate_limit() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "credentialWarmupEnabled": true,
+            "credentialWarmupHours": 48,
+            "credentialWarmupRpm": 2
+        }))
+        .unwrap();
+        let manager =
+            MultiTokenManager::new(config, vec![warmup_cred(1, 60, 0)], None, None, false).unwrap();
+        manager.record_request(1);
+        manager.record_request(1);
+        let err = manager.acquire_context(None, None).await.err().expect("RPM 打满应失败");
+        let rate_limit = err
+            .downcast_ref::<UpstreamRateLimitError>()
+            .expect("应为本地限流 429");
+        assert!(rate_limit.retry_after().is_some());
+    }
+
+    /// 新开关默认全部关闭，参数预置建议值；Admin API 部分更新：未传字段保持原值，越界值被拒绝。
+    #[test]
+    fn account_throttle_update_is_partial_and_validated() {
+        let manager = manager_with_config(serde_json::json!({}), &[1]);
+        let defaults = manager.account_throttle_settings();
+        assert!(!defaults.skip_endpoint_fallback);
+        assert!(!defaults.keep_state_on_success);
+        assert!(!defaults.reject_image_count_exceeded);
+        assert!(!defaults.rate_limit_escalation_enabled);
+        assert!(!defaults.rate_limit_breaker_enabled);
+        assert!(!defaults.warmup_enabled);
+        assert_eq!(defaults.rate_limit_escalation_window_secs, 1800);
+        assert_eq!(defaults.rate_limit_cooldown_max_secs, 1800);
+        assert_eq!(defaults.rate_limit_breaker_hits, 30);
+        assert_eq!(defaults.warmup_hours, 48);
+        assert_eq!(defaults.warmup_rpm, 20);
+
+        manager
+            .set_account_throttle_config(AccountThrottleUpdate {
+                skip_endpoint_fallback: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let next = manager.account_throttle_settings();
+        assert!(next.skip_endpoint_fallback);
+        assert_eq!(
+            AccountThrottleSettings { skip_endpoint_fallback: false, ..next },
+            defaults,
+            "只改了 skipEndpointFallback"
+        );
+
+        for bad in [
+            AccountThrottleUpdate { rate_limit_cooldown_max_secs: Some(0), ..Default::default() },
+            AccountThrottleUpdate { rate_limit_escalation_window_secs: Some(0), ..Default::default() },
+            AccountThrottleUpdate { rate_limit_escalation_window_secs: Some(86_401), ..Default::default() },
+            AccountThrottleUpdate { rate_limit_breaker_hits: Some(0), ..Default::default() },
+            AccountThrottleUpdate { rate_limit_breaker_hits: Some(10_001), ..Default::default() },
+            AccountThrottleUpdate { warmup_hours: Some(721), ..Default::default() },
+            AccountThrottleUpdate { warmup_rpm: Some(0), ..Default::default() },
+        ] {
+            assert!(manager.set_account_throttle_config(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(manager.account_throttle_settings(), next);
+    }
+
+    /// 默认配置（新开关全关）：冷却时长、熔断、预热、在途成功、Retry-After 都与引入前一致。
+    #[test]
+    fn defaults_keep_legacy_throttle_behavior() {
+        let manager = manager_with_config(
+            serde_json::json!({"accountRateLimitCooldownSecs": 30, "accountThrottleCooldownSecs": 1800}),
+            &[1, 2],
+        );
+        let rate = AccountThrottleKind::RateLimit;
+        let mut t = Instant::now();
+
+        // 不逐级：反复进入速率冷却都是 30s；不熔断：50 次 429 也不触发
+        for _ in 0..50 {
+            assert!(!manager.observe_account_throttle_at(1, rate, t));
+            let report = manager.report_account_throttled_at(1, rate, false, None, None, t);
+            assert_eq!(report.cooldown.as_secs(), 30);
+            assert_eq!(report.strikes, 0);
+            t += StdDuration::from_secs(31);
+        }
+
+        // Retry-After 取本凭据冷却时长（不取更早恢复的 #2）
+        manager.report_account_throttled_at(2, rate, false, None, None, t);
+        let report = manager.report_account_throttled_at(
+            1,
+            AccountThrottleKind::RiskControl,
+            false,
+            None,
+            None,
+            t + StdDuration::from_secs(5),
+        );
+        assert_eq!(report.remaining, 0);
+        assert_eq!(report.retry_after_secs, 1800);
+
+        // 打开逐级或熔断后，Retry-After 改取作用域内最早恢复时间（#2 剩约 25s）
+        for update in [
+            AccountThrottleUpdate { rate_limit_escalation_enabled: Some(true), ..Default::default() },
+            AccountThrottleUpdate { rate_limit_breaker_enabled: Some(true), ..Default::default() },
+        ] {
+            let m = manager_with_config(
+                serde_json::json!({"accountRateLimitCooldownSecs": 30, "accountThrottleCooldownSecs": 1800}),
+                &[1, 2],
+            );
+            m.set_account_throttle_config(update).unwrap();
+            let t0 = Instant::now();
+            m.report_account_throttled_at(2, rate, false, None, None, t0);
+            let report = m.report_account_throttled_at(
+                1,
+                AccountThrottleKind::RiskControl,
+                false,
+                None,
+                None,
+                t0 + StdDuration::from_secs(5),
+            );
+            assert_eq!(report.remaining, 0);
+            assert_eq!(report.retry_after_secs, 25, "{update:?}");
+        }
+
+        // 在途请求成功照常解除冷却
+        let manager = manager_with_config(serde_json::json!({}), &[1, 2]);
+        let sent_before = Instant::now();
+        std::thread::sleep(StdDuration::from_millis(5));
+        manager.observe_account_throttle(1, rate);
+        manager.report_account_throttled_for_request(1, rate, false, None, None);
+        manager.report_success_for_request(1, sent_before);
+        let entry = manager.snapshot().entries.into_iter().find(|e| e.id == 1).unwrap();
+        assert_eq!(entry.rate_limited_remaining_ms, None);
+        assert_eq!(entry.rate_limit_strikes, 0);
+        // 计数照常记录（只读观测，不影响调度）
+        assert_eq!(entry.rate_limit_429_last_10m, 1);
+
+        // 不预热：刚创建的凭据按 rpmLimit
+        let config: Config = serde_json::from_value(serde_json::json!({})).unwrap();
+        let manager =
+            MultiTokenManager::new(config, vec![warmup_cred(1, 60, 0)], None, None, false).unwrap();
+        for _ in 0..30 {
+            manager.record_request(1);
+        }
+        assert_eq!(manager.select_next_credential(None, None).map(|(id, _)| id), Some(1));
     }
 
     #[tokio::test]

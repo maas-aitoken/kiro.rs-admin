@@ -220,6 +220,57 @@ function SelfHealSection() {
   )
 }
 
+type ProtectionFlag =
+  | 'skipEndpointFallback'
+  | 'keepThrottleStateOnSuccess'
+  | 'rateLimitEscalationEnabled'
+  | 'rateLimitBreakerEnabled'
+  | 'warmupEnabled'
+  | 'rejectImageCountExceeded'
+
+/** 账号级 429 保护开关：默认全部关闭，关闭时行为与引入前一致 */
+const PROTECTION_FLAGS: { key: ProtectionFlag; label: string; hint: string }[] = [
+  {
+    key: 'skipEndpointFallback',
+    label: '账号级 429 跳过端点降级链',
+    hint: '不再用同一账号在 runtime / codewhisperer / amazonq 重发，直接冷却并换号；普通 429 / 5xx 不受影响',
+  },
+  {
+    key: 'keepThrottleStateOnSuccess',
+    label: '成功不清账号级限流状态',
+    hint: '账号级 429 后备用端点成功不清冷却、不绑定会话；请求发出后账号又被限时，这次成功不解除冷却；命中计数按窗口自然过期',
+  },
+  {
+    key: 'rateLimitEscalationEnabled',
+    label: '速率冷却逐级加长',
+    hint: '逐级窗口内再次进入速率冷却时，按 冷却时长 × 2^(n-1) 加长，不超过上限；冷却结束后窗口内无新 429 回到基础冷却',
+  },
+  {
+    key: 'rateLimitBreakerEnabled',
+    label: '10 分钟 429 熔断',
+    hint: '单个账号 10 分钟内速率类 429 达到阈值时，按风控冷却时长冷却',
+  },
+  {
+    key: 'warmupEnabled',
+    label: '新凭据预热',
+    hint: '创建时间不足预热时长的账号，RPM 上限取 min(账号 RPM, 预热 RPM)',
+  },
+  {
+    key: 'rejectImageCountExceeded',
+    label: '图片超限直接返回 400',
+    hint: '上游返回 IMAGE_COUNT_EXCEEDED（图片超过 100 张）时不走降级链、不换号，直接返回 400',
+  },
+]
+
+const FLAGS_OFF: Record<ProtectionFlag, boolean> = {
+  skipEndpointFallback: false,
+  keepThrottleStateOnSuccess: false,
+  rateLimitEscalationEnabled: false,
+  rateLimitBreakerEnabled: false,
+  warmupEnabled: false,
+  rejectImageCountExceeded: false,
+}
+
 function RetrySection() {
   const retry = useQuery({ queryKey: ['modelApiRetryConfig'], queryFn: getModelApiRetryConfig })
   const saveRetry = useSaver('modelApiRetryConfig', setModelApiRetryConfig, '容量类 429 重试配置已保存')
@@ -230,6 +281,12 @@ function RetrySection() {
   const [windowSecs, setWindowSecs] = useState('')
   const [cooldown, setCooldown] = useState('')
   const [rateCooldown, setRateCooldown] = useState('')
+  const [flags, setFlags] = useState<Record<ProtectionFlag, boolean>>(FLAGS_OFF)
+  const [escalationWindow, setEscalationWindow] = useState('')
+  const [cooldownMax, setCooldownMax] = useState('')
+  const [breakerHits, setBreakerHits] = useState('')
+  const [warmupHours, setWarmupHours] = useState('')
+  const [warmupRpm, setWarmupRpm] = useState('')
 
   useEffect(() => {
     const d = throttle.data
@@ -239,6 +296,19 @@ function RetrySection() {
     setWindowSecs(String(d.hitWindowSecs))
     setCooldown(String(d.cooldownSecs))
     setRateCooldown(String(d.rateLimitCooldownSecs))
+    setFlags({
+      skipEndpointFallback: d.skipEndpointFallback,
+      keepThrottleStateOnSuccess: d.keepThrottleStateOnSuccess,
+      rateLimitEscalationEnabled: d.rateLimitEscalationEnabled,
+      rateLimitBreakerEnabled: d.rateLimitBreakerEnabled,
+      warmupEnabled: d.warmupEnabled,
+      rejectImageCountExceeded: d.rejectImageCountExceeded,
+    })
+    setEscalationWindow(String(d.rateLimitEscalationWindowSecs))
+    setCooldownMax(String(d.rateLimitCooldownMaxSecs))
+    setBreakerHits(String(d.rateLimitBreakerHits))
+    setWarmupHours(String(d.warmupHours))
+    setWarmupRpm(String(d.warmupRpm))
   }, [throttle.data])
 
   return (
@@ -260,6 +330,25 @@ function RetrySection() {
         <NumberField label="风控冷却时长（suspicious activity）" value={cooldown} onChange={setCooldown} min={1} max={86400} suffix="秒" />
         <NumberField label="速率类 429 冷却时长" value={rateCooldown} onChange={setRateCooldown} min={1} max={3600} suffix="秒" />
       </div>
+      <p className="text-[12px] font-medium pt-1">账号级 429 保护（默认全部关闭，关闭时与旧行为一致）</p>
+      <p className="text-[11px] text-muted-foreground">逐级或熔断任一打开时，所有账号都在冷却时返回的 Retry-After 取最早恢复的账号。</p>
+      {PROTECTION_FLAGS.map((f) => (
+        <ToggleRow
+          key={f.key}
+          label={f.label}
+          hint={f.hint}
+          checked={flags[f.key]}
+          disabled={throttle.isLoading}
+          onChange={(v) => setFlags((prev) => ({ ...prev, [f.key]: v }))}
+        />
+      ))}
+      <div className="grid grid-cols-2 gap-3">
+        <NumberField label="逐级窗口" value={escalationWindow} onChange={setEscalationWindow} min={1} max={86400} suffix="秒" />
+        <NumberField label="逐级冷却上限" value={cooldownMax} onChange={setCooldownMax} min={1} max={86400} suffix="秒" />
+        <NumberField label="熔断阈值（10 分钟内）" value={breakerHits} onChange={setBreakerHits} min={1} max={10000} suffix="次" />
+        <NumberField label="预热时长" value={warmupHours} onChange={setWarmupHours} min={1} max={720} suffix="小时" />
+        <NumberField label="预热期 RPM 上限" value={warmupRpm} onChange={setWarmupRpm} min={1} max={100000} suffix="次/分" />
+      </div>
       <SaveButton
         pending={saveThrottle.isPending}
         disabled={throttle.isLoading}
@@ -269,6 +358,12 @@ function RetrySection() {
           retryDelayMs: parseIntField('重试退避', delayMs, 0, 60000),
           cooldownSecs: parseIntField('风控冷却时长', cooldown, 1, 86400),
           rateLimitCooldownSecs: parseIntField('速率类 429 冷却时长', rateCooldown, 1, 3600),
+          rateLimitEscalationWindowSecs: parseIntField('逐级窗口', escalationWindow, 1, 86400),
+          rateLimitCooldownMaxSecs: parseIntField('逐级冷却上限', cooldownMax, 1, 86400),
+          rateLimitBreakerHits: parseIntField('熔断阈值', breakerHits, 1, 10000),
+          warmupHours: parseIntField('预热时长', warmupHours, 1, 720),
+          warmupRpm: parseIntField('预热期 RPM 上限', warmupRpm, 1, 100000),
+          ...flags,
         }))}
       />
     </Section>

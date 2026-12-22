@@ -51,8 +51,8 @@ use super::websearch;
 /// - `usage_log.YYYY-MM-DD.jsonl`（持久化历史）
 /// - 内存聚合器（仪表盘趋势）
 /// - 客户端 Key 计数（按 Key 累计）
-#[derive(Clone)]
 pub(crate) struct UsageRecordHook {
+    permit: Option<parking_lot::Mutex<crate::kiro::budget::Permit>>,
     pub recorder: Option<SharedRecorder>,
     pub aggregator: Option<SharedAggregator>,
     pub client_keys: Option<SharedClientKeyManager>,
@@ -64,6 +64,7 @@ pub(crate) struct UsageRecordHook {
 impl UsageRecordHook {
     pub fn from_state(state: &AppState, key_id: u64, model: String) -> Self {
         Self {
+            permit: None,
             recorder: state.usage_recorder.clone(),
             aggregator: state.usage_aggregator.clone(),
             client_keys: state.client_keys.clone(),
@@ -100,6 +101,10 @@ impl UsageRecordHook {
             duration_ms: self.started_at.elapsed().as_millis() as u64,
             status: status.to_string(),
         };
+        if let Some(permit) = &self.permit {
+            permit.lock().settle(rec.input_tokens + rec.output_tokens,
+                rec.cache_read_tokens, rec.cache_creation_tokens);
+        }
         if let Some(r) = &self.recorder {
             r.record(&rec);
         }
@@ -465,12 +470,22 @@ async fn resolve_media_sources_or_reject(
         .into_response())
 }
 
+pub(super) fn is_budget_rejection(err: &Error) -> bool {
+    err.downcast_ref::<crate::kiro::error::UpstreamRateLimitError>()
+        .and_then(|e| e.budget_reason())
+        .is_some()
+}
+
 /// 将 KiroProvider 错误映射为 HTTP 响应
 pub(super) fn map_provider_error(err: Error) -> Response {
     if let Some(rate_limit) = err.downcast_ref::<crate::kiro::error::UpstreamRateLimitError>() {
         let message = if rate_limit.is_local() {
-            tracing::warn!(error = %err, "本地单账号 RPM 限流（映射为 429）");
-            "Gateway per-account rate limit reached. Retry later."
+            tracing::warn!(error = %err, "本地凭据限流（映射为 429）");
+            match rate_limit.budget_reason() {
+                Some("TPM") => "Gateway per-account TPM budget exceeded. Reduce input or max_tokens, or retry later.",
+                Some("concurrency") => "Gateway per-account concurrency limit reached. Retry later.",
+                _ => "Gateway per-account rate limit reached. Retry later.",
+            }
         } else {
             tracing::warn!(error = %err, "上游限流（映射为 429）");
             "Upstream rate limit exceeded. Retry later."
@@ -1254,25 +1269,22 @@ pub async fn post_messages(
     let tool_name_map = conversion_result.tool_name_map;
     let known_tool_names = conversion_result.known_tool_names;
 
-    // 计量（输入 token 估算 + CacheMeter 查/写）延后到上游返回后再算，避免坐在首字
-    // 关键路径上：这两项都是 O(会话长度) 的同步 CPU 工作，随对话轮数线性放大 TTFT，
-    // 且结果仅在响应完成后的 trace/用量记账里消费，不参与构建上游请求。
-    // 打包成一个延迟闭包，由下游 handler 在 call_api[_stream] 返回后、构建响应上下文前调用。
+    // Only a configured TPM threshold needs the prompt estimate before dispatch. Cache accounting
+    // remains lazy and is still performed exactly once for the selected credential.
+    let estimate = std::sync::LazyLock::new(|| token::estimate_input_tokens(
+        &payload.model, payload.system.as_deref(), &payload.messages, payload.tools.as_deref(),
+    ));
+    let reserve = || estimate.uniform + payload.max_tokens.max(0) as u64;
     let compute_metering = {
         let cache_meter = state.cache_meter.clone();
-        // payload 移入闭包（此处之后不再需要 payload 本体，request_body 已序列化）
+        let estimate = &estimate;
+        let payload = &payload;
         move |credential_id: u64| -> RequestMetering {
-            let estimate = token::estimate_input_tokens(
-                &payload.model,
-                payload.system.as_deref(),
-                &payload.messages,
-                payload.tools.as_deref(),
-            );
             let total_input_tokens = estimate.uniform as i32;
             let mut cache_usage = cache_meter
                 .as_ref()
                 .map(|cache| {
-                    super::cache_metering::compute_cache_usage(cache, &payload, credential_id)
+                    super::cache_metering::compute_cache_usage(cache, payload, credential_id)
                 })
                 .unwrap_or_default();
             // 缓存拆分的分母仍按统一系数对齐，换模型系数不改变拆分比例。
@@ -1307,6 +1319,7 @@ pub async fn post_messages(
             &request_body,
             &model,
             compute_metering,
+            &reserve,
             thinking_enabled,
             tool_name_map,
             known_tool_names,
@@ -1324,6 +1337,7 @@ pub async fn post_messages(
             &request_body,
             &model,
             compute_metering,
+            &reserve,
             extract_thinking,
             tool_name_map,
             known_tool_names,
@@ -1344,6 +1358,7 @@ async fn handle_stream_request(
     // 延迟计量：在上游 call_api_stream 返回后才调用，避免把 O(会话长度) 的
     // token 估算 + CacheMeter 查写坐在首字关键路径上。
     compute_metering: impl FnOnce(u64) -> RequestMetering,
+    reserve: &(dyn Fn() -> u64 + Sync),
     thinking_enabled: bool,
     tool_name_map: std::collections::HashMap<String, String>,
     known_tool_names: std::collections::HashSet<String>,
@@ -1354,15 +1369,19 @@ async fn handle_stream_request(
 ) -> Response {
     // 调用 Kiro API（支持多凭据故障转移）
     let call_result = match provider
-        .call_api_stream(request_body, Some(tracer.as_ref()), group.as_deref())
+        .call_api_with_retry(request_body, true, Some(tracer.as_ref()), group.as_deref(), reserve)
         .await
     {
         Ok(resp) => resp,
         Err(e) => {
             // 上游整链失败：此时仍需 input_tokens 记一次 error 用量。计量在此惰性求值，
             // 不影响首字（首字已失败）。
-            let metering = compute_metering(0);
-            hook.record(0, metering.input_tokens, 0, 0, 0, 0.0, "error");
+            let input = if is_budget_rejection(&e) {
+                0
+            } else {
+                compute_metering(0).input_tokens
+            };
+            hook.record(0, input, 0, 0, 0, 0.0, "error");
             // 重试链路全部失败、未开始返回内容：error_type 取最后一跳分类
             tracer.finalize(
                 "error",
@@ -1374,6 +1393,7 @@ async fn handle_stream_request(
             return map_provider_error(e);
         }
     };
+    let hook = UsageRecordHook { permit: call_result.permit.map(parking_lot::Mutex::new), ..hook };
     let response = call_result.response;
     let credential_id = call_result.credential_id;
 
@@ -1676,6 +1696,7 @@ async fn handle_non_stream_request(
     model: &str,
     // 延迟计量：上游返回后才求值，不阻塞响应（见 handle_stream_request 同款说明）。
     compute_metering: impl FnOnce(u64) -> RequestMetering,
+    reserve: &(dyn Fn() -> u64 + Sync),
     thinking_enabled: bool,
     tool_name_map: std::collections::HashMap<String, String>,
     // 非流式路径直接处理结构化 Event::ToolUse，不经过 <invoke> 文本嗅探，
@@ -1688,14 +1709,18 @@ async fn handle_non_stream_request(
 ) -> Response {
     // 调用 Kiro API（支持多凭据故障转移）
     let call_result = match provider
-        .call_api(request_body, Some(tracer.as_ref()), group.as_deref())
+        .call_api_with_retry(request_body, false, Some(tracer.as_ref()), group.as_deref(), reserve)
         .await
     {
         Ok(resp) => resp,
         Err(e) => {
             // 上游整链失败：惰性求值计量记一次 error 用量（不影响响应，已失败）。
-            let metering = compute_metering(0);
-            hook.record(0, metering.input_tokens, 0, 0, 0, 0.0, "error");
+            let input = if is_budget_rejection(&e) {
+                0
+            } else {
+                compute_metering(0).input_tokens
+            };
+            hook.record(0, input, 0, 0, 0, 0.0, "error");
             tracer.finalize(
                 "error",
                 last_attempt_outcome(&tracer),
@@ -1707,6 +1732,7 @@ async fn handle_non_stream_request(
         }
     };
 
+    let hook = UsageRecordHook { permit: call_result.permit.map(parking_lot::Mutex::new), ..hook };
     let response = call_result.response;
     let credential_id = call_result.credential_id;
 
@@ -2482,20 +2508,22 @@ pub async fn post_messages_cc(
     let known_tool_names = conversion_result.known_tool_names;
 
     // 计量延后到上游返回后再算，避免坐在首字关键路径上（详见 stream_request 同款说明）。
+    // Only a configured TPM threshold needs the prompt estimate before dispatch. Cache accounting
+    // remains lazy and is still performed exactly once for the selected credential.
+    let estimate = std::sync::LazyLock::new(|| token::estimate_input_tokens(
+        &payload.model, payload.system.as_deref(), &payload.messages, payload.tools.as_deref(),
+    ));
+    let reserve = || estimate.uniform + payload.max_tokens.max(0) as u64;
     let compute_metering = {
         let cache_meter = state.cache_meter.clone();
+        let estimate = &estimate;
+        let payload = &payload;
         move |credential_id: u64| -> RequestMetering {
-            let estimate = token::estimate_input_tokens(
-                &payload.model,
-                payload.system.as_deref(),
-                &payload.messages,
-                payload.tools.as_deref(),
-            );
             let total_input_tokens = estimate.uniform as i32;
             let mut cache_usage = cache_meter
                 .as_ref()
                 .map(|cache| {
-                    super::cache_metering::compute_cache_usage(cache, &payload, credential_id)
+                    super::cache_metering::compute_cache_usage(cache, payload, credential_id)
                 })
                 .unwrap_or_default();
             // 缓存拆分的分母仍按统一系数对齐，换模型系数不改变拆分比例。
@@ -2530,6 +2558,7 @@ pub async fn post_messages_cc(
             &request_body,
             &model,
             compute_metering,
+            &reserve,
             thinking_enabled,
             tool_name_map,
             known_tool_names,
@@ -2547,6 +2576,7 @@ pub async fn post_messages_cc(
             &request_body,
             &model,
             compute_metering,
+            &reserve,
             extract_thinking,
             tool_name_map,
             known_tool_names,
@@ -2568,6 +2598,7 @@ mod tests {
         key_id: u64,
     ) -> UsageRecordHook {
         UsageRecordHook {
+            permit: None,
             recorder: None,
             aggregator: None,
             client_keys: Some(keys.clone()),
@@ -2700,6 +2731,40 @@ mod tests {
     }
 
     #[test]
+    fn admission_accounting_does_not_change_billing() {
+        use crate::kiro::budget::{Config, Meter};
+        let keys = std::sync::Arc::new(crate::admin::client_keys::ClientKeyManager::new());
+        let client = keys.create("test".into(), None, None);
+        let meter = Meter::default();
+        let mut hook = usage_hook_for(&keys, client.id);
+        let cfg = Config { tpm_limit: 300, ..Default::default() };
+        hook.permit = Some(parking_lot::Mutex::new(meter.reserve(cfg, 275).unwrap()));
+        hook.record(1, 100, 50, 7, 9, 1.5, "success");
+        let usage = keys.list().into_iter().find(|k| k.id == client.id).unwrap();
+        assert_eq!((usage.total_input_tokens, usage.total_output_tokens, usage.total_cache_creation_tokens, usage.total_cache_read_tokens), (100, 50, 7, 9));
+        assert_eq!(usage.total_credits, 1.5);
+        let stats = meter.stats();
+        assert_eq!((stats.tpm_non_cache, stats.tpm_cache_read, stats.tpm_cache_write, stats.tpm_reserved), (150, 9, 7, 0));
+    }
+
+    #[test]
+    fn interrupted_response_releases_budget_without_charging_the_key() {
+        use crate::kiro::budget::{Config, Meter};
+        let keys = std::sync::Arc::new(crate::admin::client_keys::ClientKeyManager::new());
+        let client = keys.create("test".into(), None, None);
+        let meter = Meter::default();
+        let mut hook = usage_hook_for(&keys, client.id);
+        let cfg = Config { tpm_limit: 300, ..Default::default() };
+        hook.permit = Some(parking_lot::Mutex::new(meter.reserve(cfg, 250).unwrap()));
+        hook.record(1, 100, 20, 7, 9, 1.5, "error");
+        let usage = keys.list().into_iter().find(|k| k.id == client.id).unwrap();
+        assert_eq!(usage.total_credits, 0.0);
+        assert_eq!((usage.total_input_tokens, usage.total_output_tokens), (0, 0));
+        let stats = meter.stats();
+        assert_eq!((stats.budget_in_flight, stats.tpm_reserved, stats.tpm_non_cache), (0, 0, 120));
+    }
+
+    #[test]
     fn failed_requests_do_not_accumulate_key_usage() {
         let keys = std::sync::Arc::new(crate::admin::client_keys::ClientKeyManager::new());
         keys.ensure_system_key("默认密钥".into(), None, "sk-kiro-abc".into());
@@ -2743,6 +2808,18 @@ mod tests {
             "ValidationException: transient backend issue".to_string()
         ));
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn local_tpm_limit_explains_rejection() {
+        let err = crate::kiro::error::UpstreamRateLimitError::budget_limit("TPM", 12);
+        let response = map_provider_error(err.into());
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "12");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["type"], "rate_limit_error");
+        assert!(body["error"]["message"].as_str().unwrap().contains("TPM"));
     }
 
     #[test]

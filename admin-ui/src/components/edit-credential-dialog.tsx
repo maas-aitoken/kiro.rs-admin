@@ -46,6 +46,10 @@ export function EditCredentialDialog({
   const [sourceChannel, setSourceChannel] = useState(credential.sourceChannel ?? '')
   const [rpmLimit, setRpmLimit] = useState(String(credential.rpmLimit ?? 1000))
   const [loadFactor, setLoadFactor] = useState(String(credential.loadFactor ?? 10))
+  const [tpm, setTpm] = useState('0')
+  const [maxConcurrency, setMaxConcurrency] = useState('0')
+  const [includeCache, setIncludeCache] = useState(false)
+  const [monitorOnly, setMonitorOnly] = useState(false)
   const [manualMode, setManualMode] = useState(false)
 
   const groupOptions = useGroupOptions()
@@ -66,6 +70,10 @@ export function EditCredentialDialog({
       setGroups(credential.groups ?? [])
       setSourceChannel(credential.sourceChannel ?? '')
       setRpmLimit(String(credential.rpmLimit ?? 1000))
+      setTpm(String(credential.tpmLimit ?? 0))
+      setMaxConcurrency(String(credential.maxConcurrency ?? 0))
+      setIncludeCache(credential.tpmIncludeCache ?? false)
+      setMonitorOnly(credential.tpmMonitorOnly ?? false)
       setLoadFactor(String(credential.loadFactor ?? 10))
       setManualMode(false)
     }
@@ -87,6 +95,10 @@ export function EditCredentialDialog({
           groups: groups,
           sourceChannel: sourceChannel,
           rpmLimit: rpmLimit.trim() === '' ? undefined : Number(rpmLimit),
+          tpmLimit: Number(tpm),
+          tpmIncludeCache: includeCache,
+          tpmMonitorOnly: monitorOnly,
+          maxConcurrency: Number(maxConcurrency),
           loadFactor: loadFactor.trim() === '' ? undefined : Number(loadFactor),
         },
       },
@@ -191,6 +203,36 @@ export function EditCredentialDialog({
                 滑动窗口每分钟最多请求数。默认 1000；填 0 表示不限速。
               </p>
             </div>
+
+            <fieldset className="space-y-3 rounded-md border p-3">
+              <legend className="px-1 text-sm font-medium">模型请求预算</legend>
+              <div className="grid grid-cols-2 gap-3">
+                <label className="space-y-1 text-sm">
+                  <span>每分钟 Token 上限</span>
+                  <Input id="tpmLimit" type="number" required min={0} max={4294967295}
+                    value={tpm} onChange={e => setTpm(e.target.value)} disabled={isPending} />
+                </label>
+                <label className="space-y-1 text-sm">
+                  <span>最大并发数</span>
+                  <Input id="maxConcurrency" type="number" required min={0} max={4294967295}
+                    value={maxConcurrency} onChange={e => setMaxConcurrency(e.target.value)} disabled={isPending} />
+                </label>
+              </div>
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={includeCache} disabled={isPending}
+                  onChange={e => setIncludeCache(e.target.checked)} />
+                计入缓存读取和写入
+              </label>
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={monitorOnly} disabled={isPending}
+                  onChange={e => setMonitorOnly(e.target.checked)} />
+                仅统计，不执行 TPM 和并发限制
+              </label>
+              <p className="text-xs text-muted-foreground">
+                0 表示不限。按凭据统计最近 60 秒。发送前按完整输入估算值加 max_tokens 预留，
+                完成后按实际用量校正。预留超过上限可能触发本地 429。此设置不改变计费。
+              </p>
+            </fieldset>
 
             {/* 均衡负载因子 */}
             <div className="space-y-2">

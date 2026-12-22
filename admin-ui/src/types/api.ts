@@ -12,8 +12,18 @@ export interface CredentialStatusItem {
   priority: number
   /** 每分钟请求数上限（0 = 不限速） */
   rpmLimit?: number
+  tpmLimit?: number
+  tpmIncludeCache?: boolean
+  tpmMonitorOnly?: boolean
+  maxConcurrency?: number
   /** 当前滑动窗口内已用请求条数 */
   rpmCurrent?: number
+  tpmNonCache?: number
+  tpmCacheRead?: number
+  tpmCacheWrite?: number
+  tpmReserved?: number
+  budgetInFlight?: number
+  budgetHits?: number
   /** 均衡负载（SWRR）负载因子，默认 10，越大分到的请求越多 */
   loadFactor?: number
   /** 凭据加入时间（RFC3339），旧数据可能为空 */
@@ -160,6 +170,10 @@ export interface AddCredentialRequest {
   priority?: number
   /** 每分钟请求数上限（默认 10；0 表示不限速） */
   rpmLimit?: number
+  tpmLimit?: number
+  tpmIncludeCache?: boolean
+  tpmMonitorOnly?: boolean
+  maxConcurrency?: number
   /** 均衡负载的负载因子（默认 10） */
   loadFactor?: number
   authRegion?: string
@@ -195,6 +209,10 @@ export interface UpdateCredentialRequest {
   sourceChannel?: string
   /** 每分钟请求数上限（undefined 表示不修改，0 表示不限速） */
   rpmLimit?: number
+  tpmLimit?: number
+  tpmIncludeCache?: boolean
+  tpmMonitorOnly?: boolean
+  maxConcurrency?: number
   /** 均衡负载的负载因子（undefined 表示不修改） */
   loadFactor?: number
 }

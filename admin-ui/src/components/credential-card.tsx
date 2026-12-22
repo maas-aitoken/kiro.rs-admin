@@ -1137,6 +1137,31 @@ export function CredentialCard({
               </dd>
             </div>
             <div className="flex min-w-0 items-center justify-between gap-2">
+              <dt className="shrink-0 text-muted-foreground">TPM / 上限</dt>
+              <dd className="text-right tabular-nums">
+                {credential.tpmMonitorOnly || credential.tpmLimit || credential.maxConcurrency
+                  ? `${((credential.tpmNonCache ?? 0) + (credential.tpmIncludeCache ? (credential.tpmCacheRead ?? 0) + (credential.tpmCacheWrite ?? 0) : 0)).toLocaleString()} / ${credential.tpmLimit || "不限"}`
+                  : "未开启"}
+                {credential.tpmMonitorOnly && "（仅统计）"}
+              </dd>
+            </div>
+            {!!(credential.tpmMonitorOnly || credential.tpmLimit || credential.maxConcurrency) && (
+              <>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-muted-foreground">非缓存 / 读取 / 写入</dt>
+                  <dd className="text-right tabular-nums">{credential.tpmNonCache} / {credential.tpmCacheRead} / {credential.tpmCacheWrite}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-muted-foreground">预留 / 累计超限</dt>
+                  <dd>{credential.tpmReserved} / {credential.budgetHits}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-muted-foreground">模型并发 / 上限</dt>
+                  <dd>{credential.budgetInFlight} / {credential.maxConcurrency || "不限"}</dd>
+                </div>
+              </>
+            )}
+            <div className="flex min-w-0 items-center justify-between gap-2">
               <dt className="shrink-0 text-muted-foreground">RPM（本分钟/上限）</dt>
               <dd className="min-w-0 truncate text-right font-medium tabular-nums">
                 {credential.rpmLimit === 0

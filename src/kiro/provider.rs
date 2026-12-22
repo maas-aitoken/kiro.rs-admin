@@ -123,6 +123,7 @@ impl ClientCache {
 
 /// API 调用结果，附带本次实际命中的上游凭据 ID（用于用量统计）
 pub struct KiroCallResult {
+    pub(crate) permit: Option<super::budget::Permit>,
     pub response: reqwest::Response,
     pub credential_id: u64,
 }
@@ -840,24 +841,26 @@ impl KiroProvider {
     ///
     /// 支持多凭据故障转移（见 [`Self::call_api_with_retry`]）。
     /// `sink` 可选，用于逐跳上报链路追踪。
+    #[cfg(test)]
     pub async fn call_api(
         &self,
         request_body: &str,
         sink: Option<&dyn TraceSink>,
         group: Option<&str>,
     ) -> anyhow::Result<KiroCallResult> {
-        self.call_api_with_retry(request_body, false, sink, group)
+        self.call_api_with_retry(request_body, false, sink, group, &|| crate::token::estimate_approx_tokens(request_body).max(1) as u64)
             .await
     }
 
     /// 发送流式 API 请求
+    #[cfg(test)]
     pub async fn call_api_stream(
         &self,
         request_body: &str,
         sink: Option<&dyn TraceSink>,
         group: Option<&str>,
     ) -> anyhow::Result<KiroCallResult> {
-        self.call_api_with_retry(request_body, true, sink, group)
+        self.call_api_with_retry(request_body, true, sink, group, &|| crate::token::estimate_approx_tokens(request_body).max(1) as u64)
             .await
     }
 
@@ -1279,12 +1282,13 @@ impl KiroProvider {
     /// - 每个凭据最多重试 MAX_RETRIES_PER_CREDENTIAL 次
     /// - 总重试次数 = min(凭据数量 × 每凭据重试次数, MAX_TOTAL_RETRIES)
     /// - 硬上限 9 次，避免无限重试
-    async fn call_api_with_retry(
+    pub(crate) async fn call_api_with_retry(
         &self,
         request_body: &str,
         is_stream: bool,
         sink: Option<&dyn TraceSink>,
         group: Option<&str>,
+        estimate: &(dyn Fn() -> u64 + Sync),
     ) -> anyhow::Result<KiroCallResult> {
         // 重试预算按当前请求所属分组的「可用」账号数计算（排除 disabled/throttled），
         // 避免删除/禁用凭据后仍按历史峰值获得过多无效重试（首字延迟阶梯增长的一环）。
@@ -1311,17 +1315,18 @@ impl KiroProvider {
             let attempt_start = Instant::now();
             // 获取调用上下文（绑定 index、credentials、token）
             let stage_acquire_start = Instant::now();
-            let mut ctx = match self
+            let (mut ctx, permit) = match self
                 .token_manager
-                .acquire_context_routed(
+                .acquire_with_budget(
                     model.as_deref(),
                     group,
                     &request_throttled_ids,
                     session.as_deref(),
+                    Some(estimate),
                 )
                 .await
             {
-                Ok((c, route)) => {
+                Ok((c, route, permit)) => {
                     // 命中率只统计每个请求的首次选号，重试换号不重复计入
                     if attempt == 0 {
                         self.token_manager.record_route(&route);
@@ -1341,7 +1346,7 @@ impl KiroProvider {
                             "会话粘性选号"
                         );
                     }
-                    c
+                    (c, permit)
                 }
                 Err(e) => {
                     // 选号阶段本地 RPM 打满时没有请求发到上游，单独归类
@@ -1542,6 +1547,7 @@ impl KiroProvider {
                     self.token_manager.bind_session(session, ctx.id);
                 }
                 return Ok(KiroCallResult {
+                    permit,
                     response,
                     credential_id: ctx.id,
                 });
@@ -1923,6 +1929,7 @@ impl KiroProvider {
                                 status.as_u16()
                             );
                             return Ok(KiroCallResult {
+                                permit,
                                 response: fb_resp,
                                 credential_id: ctx.id,
                             });
@@ -3140,6 +3147,59 @@ mod rate_limit_classification_tests {
     const SUSPENDED_403: &str = r#"{"message":"Your User ID is temporarily suspended.","reason":"TEMPORARILY_SUSPENDED"}"#;
 
     /// 会话粘性：会话在 #2 成功后被绑定，#1 恢复后同会话仍落在 #2，新会话按负载均衡选 #1。
+    #[tokio::test]
+    async fn shadow_budget_preserves_endpoint_fallback_and_settles_only_once() {
+        let (addr, _, routes) = serve_routes(Arc::new(|_, path, _| match path {
+            "/" => (429, ACCOUNT_429.into()),
+            _ => (200, "ok".into()),
+        })).await;
+        let provider = provider_with_fallback(addr, priority_config(serde_json::json!({})), &[1, 2]);
+        let cfg = serde_json::from_str(r#"{"tpmLimit":10,"tpmMonitorOnly":true}"#).unwrap();
+        provider.token_manager().update_credential(1, None, None, None, None, None, None, None, cfg).unwrap();
+        let mut result = provider.call_api_with_retry("{}", false, None, None, &|| 100).await.unwrap();
+        assert_eq!(*routes.lock(), vec![route(1, "/"), route(1, "/fb")]);
+        assert_eq!(result.credential_id, 1);
+        let stats = entry_of(&provider, 1).budget_stats;
+        assert_eq!((stats.budget_hits, stats.tpm_reserved, stats.budget_in_flight), (1, 100, 1));
+        result.permit.as_mut().unwrap().settle(25, 20, 15);
+        let stats = entry_of(&provider, 1).budget_stats;
+        assert_eq!((stats.tpm_non_cache, stats.tpm_reserved, stats.budget_in_flight), (25, 0, 0));
+        assert_eq!(entry_of(&provider, 2).budget_stats.tpm_non_cache, 0);
+    }
+
+    #[tokio::test]
+    async fn admission_defaults_and_stream_cancellation() {
+        let (addr, seen) = serve(Arc::new(|_, _| (200, "ok".into()))).await;
+        let provider = provider(addr, serde_json::json!({}), &[1]);
+        let result = provider.call_api_with_retry("{}", false, None, None,
+            &|| panic!("no preflight estimate when disabled")).await.unwrap();
+        assert!(result.permit.is_none());
+        let manager = provider.token_manager();
+        let cfg = serde_json::from_str(r#"{"tpmLimit":100,"maxConcurrency":1}"#).unwrap();
+        manager.update_credential(1,None,None,None,None,None,None,None,cfg).unwrap();
+        let stream=provider.call_api_with_retry("{}",true,None,None,&|| 55).await.unwrap();
+        let err=provider.call_api_with_retry("{}",false,None,None,&|| 1).await.err().unwrap();
+        assert!(err.downcast_ref::<crate::kiro::error::UpstreamRateLimitError>().unwrap().is_local());
+        assert!(err.to_string().contains("concurrency"));
+        drop(stream);
+        let mut next=provider.call_api_with_retry("{}",false,None,None,&|| 99).await.unwrap();
+        next.permit.as_mut().unwrap().settle(70,100,10);
+        let err=provider.call_api_with_retry("{}",true,None,None,&|| 31).await.err().unwrap();
+        assert!(err.to_string().contains("TPM"));
+        assert_eq!(seen.lock().len(),3);
+    }
+
+    #[tokio::test]
+    async fn full_budget_skips_credential_without_upstream_attempt() {
+        let (addr, seen) = serve(Arc::new(|_, _| (200, "ok".into()))).await;
+        let provider = provider(addr, serde_json::json!({}), &[1,2]);
+        let cfg = serde_json::from_str(r#"{"tpmLimit":2}"#).unwrap();
+        provider.token_manager().update_credential(1,None,None,None,None,None,None,None,cfg).unwrap();
+        let result=provider.call_api_with_retry("{}",false,None,None,&|| 3).await.unwrap();
+        assert_eq!(result.credential_id,2);
+        assert_eq!(*seen.lock(),vec![2]);
+    }
+
     #[tokio::test]
     async fn session_sticks_to_credential_that_served_it() {
         let first_hit = Arc::new(std::sync::atomic::AtomicBool::new(true));

@@ -904,6 +904,7 @@ fn priority_key(priority: u32, invert: bool) -> u32 {
 
 /// 单个凭据条目的状态
 struct CredentialEntry {
+    budget_meter: super::budget::Meter,
     /// 凭据唯一 ID
     id: u64,
     /// 凭据信息
@@ -964,6 +965,7 @@ impl CredentialEntry {
         Self {
             id,
             credentials,
+            budget_meter: Default::default(),
             failure_count: 0,
             total_failure_count: 0,
             refresh_failure_count: 0,
@@ -1134,6 +1136,10 @@ pub struct IdcReloginCredentials {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialEntrySnapshot {
+    #[serde(flatten)]
+    pub budget: super::budget::Config,
+    #[serde(flatten)]
+    pub budget_stats: super::budget::Stats,
     /// 凭据唯一 ID
     pub id: u64,
     /// 优先级
@@ -2956,6 +2962,20 @@ impl MultiTokenManager {
         excluded_ids: &HashSet<u64>,
         session: Option<&str>,
     ) -> anyhow::Result<(CallContext, RouteDecision)> {
+        self.acquire_with_budget(model, group, excluded_ids, session, None)
+            .await.map(|(ctx, route, _)| (ctx, route))
+    }
+
+    pub(crate) async fn acquire_with_budget(
+        &self,
+        model: Option<&str>,
+        group: Option<&str>,
+        excluded_ids: &HashSet<u64>,
+        session: Option<&str>,
+        estimate: Option<&(dyn Fn() -> u64 + Sync)>,
+    ) -> anyhow::Result<(CallContext, RouteDecision, Option<super::budget::Permit>)> {
+        let mut skipped = std::borrow::Cow::Borrowed(excluded_ids);
+        let mut blocked: Option<(&'static str, u64)> = None;
         // 预算按「当前可用」凭据数（排除 disabled/throttled）计算并封顶：
         // 用 total（含禁用/冷却）会在删除/禁用凭据后仍按历史峰值膨胀，叠加无效重试与
         // token 刷新往返，导致首字延迟阶梯性增长。total 仅保留用于错误信息展示。
@@ -2976,6 +2996,7 @@ impl MultiTokenManager {
                 );
             }
 
+            let excluded_ids = skipped.as_ref();
             let (sticky_pick, decision) = self.sticky_candidate(session, model, group, excluded_ids);
             route = decision;
 
@@ -3015,7 +3036,7 @@ impl MultiTokenManager {
                         self.select_next_credential_excluding(model, group, excluded_ids);
 
                     // 当前请求作用域没有可用凭据：受控自愈（开关、最小间隔、连续轮数上限）
-                    if best.is_none() && self.try_self_heal(model, group) {
+                    if best.is_none() && blocked.is_none() && self.try_self_heal(model, group) {
                         best = self.select_next_credential_excluding(model, group, excluded_ids);
                     }
 
@@ -3026,6 +3047,9 @@ impl MultiTokenManager {
                         (new_id, new_creds)
                     } else {
                         let entries = self.entries.lock();
+                        if let Some((kind, wait)) = blocked {
+                            return Err(UpstreamRateLimitError::budget_limit(kind, wait).into());
+                        }
                         // 候选只因 RPM 打满而不可用时回 429 并带 Retry-After，标成本地限流，
                         // 让调用方和 trace 能与上游 429、凭据耗尽区分开。
                         if let Some(retry_after) =
@@ -3055,13 +3079,32 @@ impl MultiTokenManager {
                 }
             };
 
+            // Reserve before token refresh or dispatch. Do not hold entries while estimating.
+            let permit = if let Some(estimate) = estimate.filter(|_| credentials.budget.enabled()) {
+                let amount = if credentials.budget.tpm_limit > 0 { estimate() } else { 0 };
+                let meter = self.entries.lock().iter().find(|e| e.id == id)
+                    .map(|e| e.budget_meter.clone()).ok_or_else(|| anyhow::anyhow!("credential removed"))?;
+                match meter.reserve(credentials.budget, amount) {
+                    Ok(permit) => Some(permit),
+                    Err(reason) => {
+                        if blocked.is_none_or(|(_, wait)| reason.1 < wait) {
+                            blocked = Some(reason);
+                        }
+                        skipped.to_mut().insert(id);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
             // 尝试获取/刷新 Token
             match self.try_ensure_token(id, &credentials).await {
                 Ok(ctx) => {
                     // 仅在最终把凭据交给调用方时 +1（least_conn 在途计数）。
                     // 上面 token 重载的 continue 不会到达这里，故不会误增。
                     self.inc_in_flight(ctx.id);
-                    return Ok((ctx, route));
+                    return Ok((ctx, route, permit));
                 }
                 Err(e) => {
                     let Some(has_available) = self.handle_token_refresh_error(id, e)? else {
@@ -3988,6 +4031,8 @@ impl MultiTokenManager {
                     id: e.id,
                     priority: e.credentials.priority,
                     rpm_limit: e.credentials.rpm_limit,
+                    budget: e.credentials.budget,
+                    budget_stats: e.budget_meter.stats(),
                     load_factor: e.credentials.effective_load_factor(),
                     created_at: e.credentials.created_at.clone(),
                     in_flight: e.in_flight,
@@ -5182,6 +5227,7 @@ impl MultiTokenManager {
         validated_cred.id = Some(new_id);
         validated_cred.priority = new_cred.priority;
         validated_cred.rpm_limit = new_cred.rpm_limit;
+        validated_cred.budget = new_cred.budget;
         validated_cred.load_factor = new_cred.load_factor;
         if validated_cred.created_at.is_none() {
             validated_cred.created_at = new_cred
@@ -5288,6 +5334,7 @@ impl MultiTokenManager {
         groups: Option<Vec<String>>,
         source_channel: Option<Option<String>>,
         rpm_limit: Option<u32>,
+        budget: super::budget::Patch,
     ) -> anyhow::Result<()> {
         {
             let mut entries = self.entries.lock();
@@ -5321,6 +5368,7 @@ impl MultiTokenManager {
                 entry.credentials.source_channel =
                     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
             }
+            entry.credentials.budget.apply(budget);
             if let Some(v) = rpm_limit {
                 entry.credentials.rpm_limit = v; // 0 = 不限速
             }

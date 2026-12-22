@@ -658,6 +658,8 @@ impl AdminService {
                     .unwrap_or((None, None));
 
                 CredentialStatusItem {
+                    budget: entry.budget,
+                    budget_stats: entry.budget_stats,
                     id: entry.id,
                     priority: entry.priority,
                     rpm_limit: entry.rpm_limit,
@@ -1793,6 +1795,7 @@ impl AdminService {
             scopes: req.scopes,
             priority: req.priority,
             rpm_limit: req.rpm_limit,
+            budget: req.budget,
             load_factor: req.load_factor,
             created_at: Some(chrono::Utc::now().to_rfc3339()),
             region: req.region,
@@ -1943,6 +1946,7 @@ impl AdminService {
                 req.source_channel
                     .map(|v| if v.is_empty() { None } else { Some(v) }),
                 req.rpm_limit,
+                req.budget,
             )
             .map_err(|e| self.classify_error(e, id))?;
         if let Some(load_factor) = req.load_factor {
@@ -3401,6 +3405,7 @@ impl AdminService {
                 None,            // groups 不修改
                 None,            // source_channel 不修改
                 None,            // rpm_limit 不修改
+                Default::default(),
             )
             .map_err(|e| {
                 let msg = e.to_string();
@@ -3623,6 +3628,7 @@ impl AdminService {
                     None,
                     None,
                     None,
+                    Default::default(),
                 )
                 .is_ok()
             {

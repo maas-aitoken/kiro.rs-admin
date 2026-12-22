@@ -24,6 +24,10 @@ pub struct CredentialsStatusResponse {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialStatusItem {
+    #[serde(flatten)]
+    pub budget: crate::kiro::budget::Config,
+    #[serde(flatten)]
+    pub budget_stats: crate::kiro::budget::Stats,
     /// 凭据唯一 ID
     pub id: u64,
     /// 优先级（数字越小优先级越高）
@@ -136,6 +140,8 @@ pub struct SetPriorityRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddCredentialRequest {
+    #[serde(flatten)]
+    pub budget: crate::kiro::budget::Config,
     /// 刷新令牌（OAuth 凭据必填，API Key 凭据不需要）
     #[serde(alias = "refresh_token")]
     pub refresh_token: Option<String>,
@@ -295,6 +301,8 @@ pub struct UpdateRefreshTokenRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateCredentialRequest {
+    #[serde(flatten)]
+    pub budget: crate::kiro::budget::Patch,
     /// 用户邮箱（用于前端显示）
     pub email: Option<String>,
     /// 凭据级代理 URL（空字符串表示清除）
@@ -1785,8 +1793,8 @@ mod tests {
         let response = AccountsUsageResponse {
             accounts: vec![AccountUsageItem {
                 id: "1".to_string(),
-                email: Some("amy.joke@ever5d.com".to_string()),
-                user_id: Some("d-90667167fc.user-1".to_string()),
+                email: Some("fixture".to_string()),
+                user_id: Some("fixture-user-id".to_string()),
                 enabled: true,
                 groups: vec!["default".to_string(), "team".to_string()],
                 source_channel: Some("manual".to_string()),
@@ -1806,7 +1814,7 @@ mod tests {
         let json = serde_json::to_value(response).unwrap();
         let account = &json["accounts"][0];
         assert_eq!(account["id"], "1");
-        assert_eq!(account["userId"], "d-90667167fc.user-1");
+        assert_eq!(account["userId"], "fixture-user-id");
         assert_eq!(account["groups"], serde_json::json!(["default", "team"]));
         assert_eq!(account["sourceChannel"], "manual");
         assert_eq!(account["rpmLimit"], 10);

@@ -964,7 +964,7 @@ pub struct MonitorConfigResponse {
     pub enabled: bool,
     pub channels: Vec<MonitorChannelResponse>,
     pub usage_alert_enabled: bool,
-    pub usage_threshold_percent: f64,
+    pub usage_thresholds_percent: Vec<f64>,
     pub no_claude_alert_enabled: bool,
     pub idle_alert_enabled: bool,
     pub idle_thresholds_minutes: Vec<u64>,
@@ -1008,7 +1008,8 @@ pub struct SetMonitorConfigRequest {
     pub enabled: bool,
     pub channels: Vec<SetMonitorChannelRequest>,
     pub usage_alert_enabled: bool,
-    pub usage_threshold_percent: f64,
+    #[serde(alias = "usageThresholdPercent", deserialize_with = "crate::model::monitor::read_usage_thresholds")]
+    pub usage_thresholds_percent: Vec<f64>,
     /// 旧版前端不传时默认开启
     #[serde(default = "default_monitor_channel_enabled")]
     pub no_claude_alert_enabled: bool,

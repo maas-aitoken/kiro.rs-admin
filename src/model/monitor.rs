@@ -1,6 +1,6 @@
 //! 监控通知配置
 //!
-//! 两类告警：单账号用量超过阈值、服务在若干分钟内没有任何请求日志。
+//! 监控账号用量、Claude 可用性和成功请求间隔。
 //! 通知通过企业微信 / 飞书 / 钉钉的群机器人 webhook 发送。
 
 use chrono::NaiveTime;
@@ -96,8 +96,12 @@ pub struct MonitorConfig {
     #[serde(default = "default_true")]
     pub usage_alert_enabled: bool,
     /// 用量告警阈值（百分比，1..=100）
-    #[serde(default = "default_usage_threshold_percent")]
-    pub usage_threshold_percent: f64,
+    #[serde(
+        default = "default_usage_thresholds_percent",
+        alias = "usageThresholdPercent",
+        deserialize_with = "read_usage_thresholds"
+    )]
+    pub usage_thresholds_percent: Vec<f64>,
     /// 无 Claude 模型告警开关：拉取或刷新模型列表时发现账号没有 Claude 模型
     #[serde(default = "default_true")]
     pub no_claude_alert_enabled: bool,
@@ -116,8 +120,22 @@ fn default_true() -> bool {
     true
 }
 
-fn default_usage_threshold_percent() -> f64 {
-    90.0
+fn default_usage_thresholds_percent() -> Vec<f64> {
+    vec![80.0, 90.0, 100.0]
+}
+
+pub fn read_usage_thresholds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<f64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Levels {
+        Legacy(f64),
+        Multiple(Vec<f64>),
+    }
+    Ok(match Levels::deserialize(d)? {
+        Levels::Legacy(90.0) => default_usage_thresholds_percent(),
+        Levels::Legacy(value) => vec![value],
+        Levels::Multiple(values) => values,
+    })
 }
 
 fn default_idle_thresholds_minutes() -> Vec<u64> {
@@ -130,7 +148,7 @@ impl Default for MonitorConfig {
             enabled: false,
             channels: Vec::new(),
             usage_alert_enabled: true,
-            usage_threshold_percent: default_usage_threshold_percent(),
+            usage_thresholds_percent: default_usage_thresholds_percent(),
             no_claude_alert_enabled: true,
             idle_alert_enabled: true,
             idle_thresholds_minutes: default_idle_thresholds_minutes(),
@@ -147,8 +165,15 @@ impl MonitorConfig {
 
     /// 归一化（阈值排序去重、去空白）并校验；返回的错误信息可直接展示给用户
     pub fn normalize_and_validate(&mut self) -> Result<(), String> {
-        if !self.usage_threshold_percent.is_finite()
-            || !(1.0..=100.0).contains(&self.usage_threshold_percent)
+        self.usage_thresholds_percent.sort_by(f64::total_cmp);
+        self.usage_thresholds_percent.dedup();
+        if !(1..=3).contains(&self.usage_thresholds_percent.len()) {
+            return Err("用量阈值需要设置 1 至 3 档".into());
+        }
+        if self
+            .usage_thresholds_percent
+            .iter()
+            .any(|v| !(1.0..=100.0).contains(v))
         {
             return Err("用量阈值必须在 1 到 100 之间".to_string());
         }
@@ -201,7 +226,10 @@ impl MonitorConfig {
             if !c.webhook_url.starts_with("https://") || c.webhook_url.len() <= "https://".len() {
                 return Err(format!("{} 渠道的 webhook 地址必须以 https:// 开头", label));
             }
-            if c.webhook_url.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            if c.webhook_url
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+            {
                 return Err(format!("{} 渠道的 webhook 地址包含非法字符", label));
             }
         }
@@ -229,11 +257,26 @@ mod tests {
         let cfg: MonitorConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(cfg, MonitorConfig::default());
         assert!(!cfg.enabled);
-        assert_eq!(cfg.usage_threshold_percent, 90.0);
+        assert_eq!(cfg.usage_thresholds_percent, vec![80.0, 90.0, 100.0]);
         assert!(cfg.no_claude_alert_enabled);
         assert_eq!(cfg.idle_thresholds_minutes, vec![10, 30]);
         assert!(cfg.quiet_periods.is_empty());
         assert!(!cfg.is_quiet_at(t("03:00")));
+    }
+
+    #[test]
+    fn usage_levels_support_legacy_and_validate() {
+        for (value, expected) in [("90", vec![80., 90., 100.]), ("75", vec![75.])] {
+            let cfg: MonitorConfig =
+                serde_json::from_str(&format!(r#"{{"usageThresholdPercent":{value}}}"#)).unwrap();
+            assert_eq!(cfg.usage_thresholds_percent, expected);
+        }
+        let mut cfg = MonitorConfig::default();
+        cfg.usage_thresholds_percent = vec![100., 80., 80.];
+        cfg.normalize_and_validate().unwrap();
+        assert_eq!(cfg.usage_thresholds_percent, vec![80., 100.]);
+        cfg.usage_thresholds_percent = vec![10., 20., 30., 40.];
+        assert!(cfg.normalize_and_validate().is_err());
     }
 
     #[test]
@@ -268,7 +311,7 @@ mod tests {
     #[test]
     fn validate_rejects_bad_values() {
         let mut cfg = MonitorConfig {
-            usage_threshold_percent: 0.0,
+            usage_thresholds_percent: vec![0.0],
             ..Default::default()
         };
         assert!(cfg.normalize_and_validate().is_err());

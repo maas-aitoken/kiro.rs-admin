@@ -53,7 +53,7 @@
       }
     ],
     "usageAlertEnabled": true,
-    "usageThresholdPercent": 90,
+    "usageThresholdsPercent": [80, 90, 100],
     "noClaudeAlertEnabled": true,
     "idleAlertEnabled": true,
     "idleThresholdsMinutes": [10, 30],

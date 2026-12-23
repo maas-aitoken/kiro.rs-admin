@@ -59,11 +59,11 @@ pub struct UsageRecorder {
     dir: PathBuf,
     /// 保留天数（运行时可改），cleanup_old_logs 时读取。
     retention_days: std::sync::atomic::AtomicI64,
-    /// 最近一次记录请求的时间（Unix 秒），0 表示本进程启动后还没有请求。供无请求告警使用。
-    last_record_ts: std::sync::atomic::AtomicI64,
 }
 
 struct RecorderState {
+    last_success: i64,
+    last_error: i64,
     /// 当前打开的 writer 与对应日期
     current_date: Option<NaiveDate>,
     writer: Option<BufWriter<File>>,
@@ -85,12 +85,13 @@ impl UsageRecorder {
         }
         Self {
             inner: Mutex::new(RecorderState {
+                last_success: 0,
+                last_error: 0,
                 current_date: None,
                 writer: None,
             }),
             dir,
             retention_days: std::sync::atomic::AtomicI64::new(retention_days.max(1)),
-            last_record_ts: std::sync::atomic::AtomicI64::new(0),
         }
     }
 
@@ -101,11 +102,6 @@ impl UsageRecorder {
 
     /// 同步写入一条记录。失败仅 warn，不阻塞请求。
     pub fn record(&self, rec: &UsageRecord) {
-        // 先记时间：即使下面写文件失败，请求也确实发生了
-        self.last_record_ts.store(
-            chrono::Utc::now().timestamp(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
         let line = match serde_json::to_string(rec) {
             Ok(s) => s,
             Err(e) => {
@@ -115,6 +111,13 @@ impl UsageRecorder {
         };
         let today = Local::now().date_naive();
         let mut state = self.inner.lock();
+        let now = chrono::Utc::now().timestamp();
+        if rec.status == "success" {
+            state.last_success = now;
+            state.last_error = 0;
+        } else {
+            state.last_error = now;
+        }
         if state.current_date != Some(today) || state.writer.is_none() {
             // 切换到当日文件
             let path = self.log_path(today);
@@ -139,10 +142,10 @@ impl UsageRecorder {
         }
     }
 
-    /// 最近一次记录请求的时间（Unix 秒），0 表示本进程启动后还没有请求
-    pub fn last_record_ts(&self) -> i64 {
-        self.last_record_ts
-            .load(std::sync::atomic::Ordering::Relaxed)
+    /// 最近成功时间和此后最近报错时间（Unix 秒，0 表示无记录）。
+    pub fn request_times(&self) -> (i64, i64) {
+        let state = self.inner.lock();
+        (state.last_success, state.last_error)
     }
 
     /// 获取保留天数
@@ -853,6 +856,22 @@ mod tests {
     fn parse_log_filename() {
         assert!(parse_usage_log_filename("usage_log.2026-05-22.jsonl").is_some());
         assert!(parse_usage_log_filename("foo.bar").is_none());
+    }
+
+    #[test]
+    fn monitor_tracks_errors_since_last_success() {
+        let dir = std::env::temp_dir().join(format!("kiro-usage-{}", uuid::Uuid::new_v4()));
+        let recorder = UsageRecorder::with_retention(dir.clone(), 1);
+        recorder.record(&rec_at(Utc::now(), 1, 0, "error"));
+        let (success, error) = recorder.request_times();
+        assert_eq!(success, 0);
+        assert!(error > 0);
+        recorder.record(&rec_at(Utc::now(), 1, 7, "success"));
+        let (success, error) = recorder.request_times();
+        assert!(success > 0);
+        assert_eq!(error, 0);
+        drop(recorder);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn rec_at(ts: DateTime<Utc>, key_id: u64, cred: u64, status: &str) -> UsageRecord {

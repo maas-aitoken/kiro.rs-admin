@@ -1230,7 +1230,7 @@ impl AdminService {
                 })
                 .collect(),
             usage_alert_enabled: cfg.usage_alert_enabled,
-            usage_threshold_percent: cfg.usage_threshold_percent,
+            usage_thresholds_percent: cfg.usage_thresholds_percent.clone(),
             no_claude_alert_enabled: cfg.no_claude_alert_enabled,
             idle_alert_enabled: cfg.idle_alert_enabled,
             idle_thresholds_minutes: cfg.idle_thresholds_minutes.clone(),
@@ -1296,7 +1296,7 @@ impl AdminService {
             enabled: req.enabled,
             channels,
             usage_alert_enabled: req.usage_alert_enabled,
-            usage_threshold_percent: req.usage_threshold_percent,
+            usage_thresholds_percent: req.usage_thresholds_percent,
             no_claude_alert_enabled: req.no_claude_alert_enabled,
             idle_alert_enabled: req.idle_alert_enabled,
             idle_thresholds_minutes: req.idle_thresholds_minutes,
@@ -1433,17 +1433,15 @@ impl AdminService {
                 })
                 .collect()
         };
-        let due = self
-            .monitor
-            .usage_alerts_due(&samples, &existing_ids, cfg.usage_threshold_percent);
-        if due.is_empty() {
-            return;
-        }
-        let n = monitor::usage_notification(&due, cfg.usage_threshold_percent);
-        if self.send_monitor_notification(&cfg, &n).await {
-            tracing::info!("已发送用量告警：{} 个账号", due.len());
-            self.monitor
-                .mark_usage_alerted(due.iter().map(|s| s.id), now_ts);
+        for batch in self.monitor.usage_alerts_due(
+            &samples,
+            &existing_ids,
+            &cfg.usage_thresholds_percent,
+        ) {
+            let n = monitor::usage_notification(&batch.samples, batch.threshold, batch.recovered);
+            if self.send_monitor_notification(&cfg, &n).await {
+                self.monitor.mark_usage_sent(&batch, now_ts);
+            }
         }
     }
 
@@ -1462,7 +1460,20 @@ impl AdminService {
         };
         let svc = Arc::clone(self);
         tokio::spawn(async move {
-            while let Some(first) = rx.recv().await {
+            // 禁用最后一个账号不会产生模型事件，同一任务串行检查以避免重复通知。
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                let first = tokio::select! {
+                    event = rx.recv() => match event {
+                        Some(event) => event,
+                        None => break,
+                    },
+                    _ = interval.tick() => {
+                        svc.handle_model_list_events(&[]).await;
+                        continue;
+                    }
+                };
                 let mut batch = vec![first];
                 let deadline = tokio::time::Instant::now() + BATCH_WINDOW;
                 while let Ok(Some(event)) = tokio::time::timeout_at(deadline, rx.recv()).await {
@@ -1478,7 +1489,9 @@ impl AdminService {
         let existing_ids: HashSet<u64> = snapshot.entries.iter().map(|e| e.id).collect();
         // 先更新标记（重新出现 Claude 的账号重新武装），再判断是否发送
         let due = self.monitor.no_claude_alerts_due(events, &existing_ids);
-        if due.is_empty() {
+        let available = snapshot.claude_available_count();
+        let zero_due = self.monitor.zero_available_due(available);
+        if due.is_empty() && !zero_due {
             return;
         }
         let cfg = self.monitor.config();
@@ -1501,15 +1514,15 @@ impl AdminService {
                 sample_model_ids: e.sample_model_ids.clone(),
             })
             .collect();
-        let n = monitor::no_claude_notification(&samples);
+        let n = monitor::no_claude_notification(&samples, available);
         if self.send_monitor_notification(&cfg, &n).await {
-            tracing::info!("已发送无 Claude 模型告警：{} 个账号", samples.len());
+            tracing::info!("已发送无 Claude 模型告警，剩余可用账号：{}", available);
             self.monitor
-                .mark_no_claude_alerted(samples.iter().map(|s| s.id), Utc::now().timestamp());
+                .mark_no_claude_alerted(samples.iter().map(|s| s.id), Utc::now().timestamp(), available);
         }
     }
 
-    /// 启动无请求监控：每 30 秒检查一次距最近一条请求日志的时长，
+    /// 启动无请求监控：每 30 秒检查一次距最近一条成功请求日志的时长，
     /// 跨过 `idleThresholdsMinutes` 的某一档时通知，请求恢复后再通知一次。
     pub fn start_idle_monitor(self: &Arc<Self>) {
         let svc = Arc::clone(self);
@@ -1522,21 +1535,24 @@ impl AdminService {
                 let active = cfg.enabled
                     && cfg.idle_alert_enabled
                     && !cfg.is_quiet_at(chrono::Local::now().time());
-                let last_request_ts = svc
+                let (last_success, last_error) = svc
                     .usage_recorder
                     .as_ref()
-                    .map(|r| r.last_record_ts())
-                    .unwrap_or(0);
+                    .map(|r| r.request_times())
+                    .unwrap_or_default();
+                let now = Utc::now().timestamp();
                 let Some(event) = svc.monitor.idle_tick(
-                    Utc::now().timestamp(),
-                    last_request_ts,
+                    now,
+                    last_success,
                     active,
                     &cfg.idle_thresholds_minutes,
                 ) else {
                     continue;
                 };
+                let has_errors = matches!(event, IdleEvent::Alert { idle_secs, .. }
+                    if last_error > 0 && last_error >= now - idle_secs);
                 let sent = svc
-                    .send_monitor_notification(&cfg, &monitor::idle_notification(event))
+                    .send_monitor_notification(&cfg, &monitor::idle_notification(event, has_errors))
                     .await;
                 if let (true, IdleEvent::Alert { level_minutes, .. }) = (sent, event) {
                     tracing::info!("已发送无请求告警：阈值 {} 分钟", level_minutes);

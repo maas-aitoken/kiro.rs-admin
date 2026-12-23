@@ -1249,6 +1249,16 @@ pub struct ManagerSnapshot {
     pub available: usize,
 }
 
+impl ManagerSnapshot {
+    /// 监控只排除禁用和 no_claude 分组，不扣除临时限流的账号。
+    pub fn claude_available_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| !e.disabled && !e.groups.iter().any(|g| g == NO_CLAUDE_GROUP))
+            .count()
+    }
+}
+
 /// 账号级风控配置的局部更新，`None` 表示不修改。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AccountThrottleUpdate {
@@ -9527,6 +9537,17 @@ mod tests {
         assert_eq!(second.sample_model_ids, vec!["glm-5", "gpt-5.6-sol"]);
 
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn monitor_claude_count_excludes_disabled_and_no_claude() {
+        let manager = prioritized_manager(serde_json::json!({}), &[1, 2]);
+        manager.set_model_cache_for_test(1, &["glm-5"]);
+        let mut snapshot = manager.snapshot();
+        snapshot.entries[0].groups.push("other".into());
+        assert_eq!(snapshot.claude_available_count(), 1);
+        snapshot.entries[1].disabled = true;
+        assert_eq!(snapshot.claude_available_count(), 0);
     }
 
     #[tokio::test]

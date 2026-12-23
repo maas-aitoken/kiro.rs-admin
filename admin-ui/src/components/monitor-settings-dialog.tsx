@@ -60,7 +60,7 @@ interface Draft {
   enabled: boolean
   channels: ChannelDraft[]
   usageAlertEnabled: boolean
-  usageThresholdPercent: string
+  usageThresholdsPercent: string
   noClaudeAlertEnabled: boolean
   idleAlertEnabled: boolean
   idleThresholds: string
@@ -83,7 +83,7 @@ function toDraft(cfg: MonitorConfig): Draft {
       enabled: c.enabled,
     })),
     usageAlertEnabled: cfg.usageAlertEnabled,
-    usageThresholdPercent: String(cfg.usageThresholdPercent),
+    usageThresholdsPercent: cfg.usageThresholdsPercent.join(', '),
     noClaudeAlertEnabled: cfg.noClaudeAlertEnabled,
     idleAlertEnabled: cfg.idleAlertEnabled,
     idleThresholds: cfg.idleThresholdsMinutes.join(', '),
@@ -93,8 +93,11 @@ function toDraft(cfg: MonitorConfig): Draft {
 
 /** 校验并转换为请求体；不合法时抛出可直接展示的错误 */
 function toRequest(draft: Draft): SetMonitorConfig {
-  const threshold = Number(draft.usageThresholdPercent)
-  if (draft.usageThresholdPercent.trim() === '' || !Number.isFinite(threshold) || threshold < 1 || threshold > 100) {
+  const usageThresholdsPercent = [...new Set(draft.usageThresholdsPercent.split(/[,，\s]+/).filter(Boolean).map(Number))]
+  if (!usageThresholdsPercent.length || usageThresholdsPercent.length > 3) {
+    throw new Error('用量阈值需要设置 1 至 3 档')
+  }
+  if (usageThresholdsPercent.some(v => !Number.isFinite(v) || v < 1 || v > 100)) {
     throw new Error('用量阈值必须在 1 到 100 之间')
   }
 
@@ -143,7 +146,7 @@ function toRequest(draft: Draft): SetMonitorConfig {
     enabled: draft.enabled,
     channels,
     usageAlertEnabled: draft.usageAlertEnabled,
-    usageThresholdPercent: threshold,
+    usageThresholdsPercent,
     noClaudeAlertEnabled: draft.noClaudeAlertEnabled,
     idleAlertEnabled: draft.idleAlertEnabled,
     idleThresholdsMinutes,
@@ -178,7 +181,7 @@ export function MonitorSettingsDialog({ open, onOpenChange }: MonitorSettingsDia
             <BellRing className="h-4 w-4" />监控通知
           </DialogTitle>
           <DialogDescription>
-            账号用量超过阈值、或服务一段时间没有请求时，通过群机器人发送通知。保存后立即生效。
+            通过群机器人通知账号用量、Claude 模型可用情况和成功请求中断。保存后立即生效。
           </DialogDescription>
         </DialogHeader>
         {open && <MonitorSettingsForm />}
@@ -350,7 +353,7 @@ function MonitorSettingsForm() {
 
         <Section
           title="用量告警"
-          desc="单个账号的用量达到阈值时通知一次；用量回落（计费周期重置）后再次超过会重新通知。"
+          desc="每个账号逐档通知，一次跨多档只通知最高档。用量回落到已告警档位以下时通知恢复。"
         >
           <ToggleRow
             label="启用用量告警"
@@ -358,19 +361,13 @@ function MonitorSettingsForm() {
             onChange={(v) => patch({ usageAlertEnabled: v })}
           />
           <label className="space-y-1 block">
-            <span className="text-[12px] text-muted-foreground">用量阈值</span>
-            <div className="flex items-center gap-1.5">
-              <Input
-                type="number"
-                inputMode="decimal"
-                min={1}
-                max={100}
-                value={draft.usageThresholdPercent}
-                onChange={(e) => patch({ usageThresholdPercent: e.target.value })}
-                className="h-8 text-[13px] w-28"
-              />
-              <span className="text-[11px] text-muted-foreground">%</span>
-            </div>
+            <span className="text-[12px] text-muted-foreground">用量阈值（%，最多 3 档，用逗号分隔）</span>
+            <Input
+              value={draft.usageThresholdsPercent}
+              onChange={(e) => patch({ usageThresholdsPercent: e.target.value })}
+              placeholder="80, 90, 100"
+              className="h-8 text-[13px]"
+            />
           </label>
           {!data.balanceRefreshEnabled && (
             <p className="text-[11px] text-amber-600 dark:text-amber-500">
@@ -381,7 +378,7 @@ function MonitorSettingsForm() {
 
         <Section
           title="无 Claude 模型告警"
-          desc="后台刷新或手动查询模型列表时，发现账号没有 Claude 模型（会被自动移到 no_claude 分组）就通知一次；之后模型列表恢复 Claude 再消失会重新通知。"
+          desc="发现账号没有 Claude 模型时，通知剩余可用账号数（排除禁用和 no_claude 分组）。可用账号为 0 时告警一次。"
         >
           <ToggleRow
             label="启用无 Claude 模型告警"
@@ -392,7 +389,7 @@ function MonitorSettingsForm() {
 
         <Section
           title="无请求告警"
-          desc="距最近一条请求日志的时长每跨过一档阈值通知一次，请求恢复后再通知一次。"
+          desc="按连续没有成功请求的时长分档通知。期间有报错会注明，成功请求恢复后再通知一次。"
         >
           <ToggleRow
             label="启用无请求告警"

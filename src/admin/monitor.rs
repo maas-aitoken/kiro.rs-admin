@@ -1,7 +1,7 @@
 //! 监控通知：群机器人发送 + 告警去重状态
 //!
 //! - 发送：企业微信 / 飞书 / 钉钉群机器人 webhook
-//! - 用量告警：同一账号超过阈值后只通知一次，回落到阈值以下后重新武装
+//! - 用量告警：逐账号记录已通知的最高档，回落后通知恢复
 //! - 无请求告警：多级阈值，每一档在一段空闲期内只通知一次，请求恢复后发恢复通知
 //!
 //! 这里只放与 HTTP / 状态机相关的逻辑，调度（何时检查）由 `AdminService` 负责。
@@ -315,6 +315,8 @@ pub struct UsageSample {
 #[serde(rename_all = "camelCase")]
 struct AlertMark {
     alerted_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    level: Option<f64>,
 }
 
 /// 持久化的告警标记，按告警类型分开
@@ -325,6 +327,8 @@ struct AlertMarks {
     usage: HashMap<u64, AlertMark>,
     #[serde(default)]
     no_claude: HashMap<u64, AlertMark>,
+    #[serde(default)]
+    zero_available: bool,
 }
 
 impl AlertMarks {
@@ -341,15 +345,32 @@ impl AlertMarks {
         } else {
             Self {
                 usage: serde_json::from_value(value).unwrap_or_default(),
-                no_claude: HashMap::new(),
+                ..Default::default()
             }
         }
     }
 }
 
-pub fn usage_notification(samples: &[UsageSample], threshold: f64) -> Notification {
+pub struct UsageBatch {
+    pub samples: Vec<UsageSample>,
+    pub threshold: f64,
+    pub recovered: bool,
+    next_level: Option<f64>,
+}
+
+pub fn usage_notification(
+    samples: &[UsageSample],
+    threshold: f64,
+    recovered: bool,
+) -> Notification {
+    let action = if recovered {
+        "已回落至"
+    } else {
+        "已达到"
+    };
+    let suffix = if recovered { "以下" } else { "" };
     let mut lines = vec![format!(
-        "以下 {} 个账号用量已达到 {}%：",
+        "以下 {} 个账号用量{action} {}%{suffix}：",
         samples.len(),
         fmt_number(threshold)
     )];
@@ -379,7 +400,14 @@ pub fn usage_notification(samples: &[UsageSample], threshold: f64) -> Notificati
             samples.len() - MAX_ACCOUNTS_PER_MESSAGE
         ));
     }
-    Notification::new("kiro.rs 账号用量告警", lines)
+    Notification::new(
+        if recovered {
+            "kiro.rs 账号用量告警恢复"
+        } else {
+            "kiro.rs 账号用量告警"
+        },
+        lines,
+    )
 }
 
 /// 去掉多余小数：90.0 → "90"，12.5 → "12.5"
@@ -403,7 +431,11 @@ pub struct NoClaudeSample {
     pub sample_model_ids: Vec<String>,
 }
 
-pub fn no_claude_notification(samples: &[NoClaudeSample]) -> Notification {
+pub fn no_claude_notification(samples: &[NoClaudeSample], available: usize) -> Notification {
+    let count = format!("当前 Claude 可用账号：{available} 个（已排除禁用和 no_claude 分组）");
+    if samples.is_empty() {
+        return Notification::new("kiro.rs Claude 可用账号为 0", vec![count]);
+    }
     let mut lines = vec![format!(
         "以下 {} 个账号拉取到的模型列表中没有 Claude 模型，已自动移到 {} 分组，不再承接 Claude 请求：",
         samples.len(),
@@ -431,6 +463,7 @@ pub fn no_claude_notification(samples: &[NoClaudeSample]) -> Notification {
             samples.len() - MAX_ACCOUNTS_PER_MESSAGE
         ));
     }
+    lines.insert(0, count);
     Notification::new("kiro.rs 账号无 Claude 模型", lines)
 }
 
@@ -452,7 +485,7 @@ struct IdleState {
     fired: u64,
 }
 
-pub fn idle_notification(event: IdleEvent) -> Notification {
+pub fn idle_notification(event: IdleEvent, has_errors: bool) -> Notification {
     match event {
         IdleEvent::Alert {
             level_minutes,
@@ -460,7 +493,14 @@ pub fn idle_notification(event: IdleEvent) -> Notification {
         } => Notification::new(
             "kiro.rs 无请求告警",
             vec![
-                format!("已连续 {} 分钟没有请求日志", idle_secs / 60),
+                if has_errors {
+                    format!(
+                        "已连续 {} 分钟没有成功请求日志，期间有请求报错",
+                        idle_secs / 60
+                    )
+                } else {
+                    format!("已连续 {} 分钟没有请求日志", idle_secs / 60)
+                },
                 format!("触发阈值：{} 分钟", level_minutes),
             ],
         ),
@@ -508,46 +548,81 @@ impl Monitor {
         *self.config.lock() = config;
     }
 
-    /// 找出本轮需要通知的账号（达到阈值且尚未通知过），同时清理失效的标记：
-    /// 用量回落到阈值以下的账号重新武装，已删除的账号丢弃标记。
-    ///
-    /// `existing_ids` 是当前所有凭据 ID；不在 `samples` 里但仍存在的账号
-    /// （例如已禁用、本轮没有余额数据）保留标记，避免重新启用后重复通知。
+    /// 只清理已删除的账号。缺失采样和发送失败均保留原来的告警档位。
     pub fn usage_alerts_due(
         &self,
         samples: &[UsageSample],
         existing_ids: &HashSet<u64>,
-        threshold: f64,
-    ) -> Vec<UsageSample> {
-        let below: HashSet<u64> = samples
-            .iter()
-            .filter(|s| s.usage_percentage < threshold)
-            .map(|s| s.id)
-            .collect();
+        thresholds: &[f64],
+    ) -> Vec<UsageBatch> {
         let mut marks = self.marks.lock();
         let before = marks.usage.len();
-        marks
-            .usage
-            .retain(|id, _| existing_ids.contains(id) && !below.contains(id));
-        let changed = marks.usage.len() != before;
-        let due: Vec<UsageSample> = samples
-            .iter()
-            .filter(|s| s.usage_percentage >= threshold && !marks.usage.contains_key(&s.id))
-            .cloned()
-            .collect();
-        if changed {
+        // 删除档位不代表账号用量回落，避免修改配置后误报恢复。
+        marks.usage.retain(|id, mark| {
+            existing_ids.contains(id) && mark.level.is_none_or(|v| thresholds.contains(&v))
+        });
+        if marks.usage.len() != before {
             self.save_marks(&marks);
         }
-        due
+        let mut batches: Vec<UsageBatch> = Vec::new();
+        for sample in samples {
+            let previous = marks.usage.get(&sample.id).map(|m| {
+                m.level.unwrap_or_else(|| match thresholds {
+                    [single] => *single,
+                    _ => 90.0,
+                })
+            });
+            let next_level = thresholds
+                .iter()
+                .copied()
+                .filter(|t| *t <= sample.usage_percentage)
+                .max_by(f64::total_cmp);
+            if previous == next_level {
+                continue;
+            }
+            let recovered = previous > next_level;
+            let threshold = if recovered { previous } else { next_level }.unwrap();
+            if let Some(batch) = batches.iter_mut().find(|b| {
+                b.threshold == threshold && b.next_level == next_level && b.recovered == recovered
+            }) {
+                batch.samples.push(sample.clone());
+            } else {
+                batches.push(UsageBatch {
+                    samples: vec![sample.clone()],
+                    threshold,
+                    recovered,
+                    next_level,
+                });
+            }
+        }
+        batches
     }
 
-    /// 用量告警发送成功后记录标记
-    pub fn mark_usage_alerted(&self, ids: impl IntoIterator<Item = u64>, now_ts: i64) {
+    pub fn mark_usage_sent(&self, batch: &UsageBatch, now_ts: i64) {
         let mut marks = self.marks.lock();
-        for id in ids {
-            marks.usage.insert(id, AlertMark { alerted_at: now_ts });
+        for sample in &batch.samples {
+            if let Some(level) = batch.next_level {
+                marks.usage.insert(
+                    sample.id,
+                    AlertMark {
+                        alerted_at: now_ts,
+                        level: Some(level),
+                    },
+                );
+            } else {
+                marks.usage.remove(&sample.id);
+            }
         }
         self.save_marks(&marks);
+    }
+
+    pub fn zero_available_due(&self, available: usize) -> bool {
+        let mut marks = self.marks.lock();
+        if available > 0 && marks.zero_available {
+            marks.zero_available = false;
+            self.save_marks(&marks);
+        }
+        available == 0 && !marks.zero_available
     }
 
     /// 根据一批模型列表事件找出需要通知的「无 Claude 模型」账号，同时清理失效标记：
@@ -586,10 +661,22 @@ impl Monitor {
     }
 
     /// 无 Claude 模型告警发送成功后记录标记
-    pub fn mark_no_claude_alerted(&self, ids: impl IntoIterator<Item = u64>, now_ts: i64) {
+    pub fn mark_no_claude_alerted(
+        &self,
+        ids: impl IntoIterator<Item = u64>,
+        now_ts: i64,
+        available: usize,
+    ) {
         let mut marks = self.marks.lock();
+        marks.zero_available = available == 0;
         for id in ids {
-            marks.no_claude.insert(id, AlertMark { alerted_at: now_ts });
+            marks.no_claude.insert(
+                id,
+                AlertMark {
+                    alerted_at: now_ts,
+                    level: None,
+                },
+            );
         }
         self.save_marks(&marks);
     }
@@ -777,38 +864,52 @@ mod tests {
 
     #[test]
     fn all_monitor_alert_requests_include_monitor_name() {
-        let c = channel(NotifyChannelKind::Feishu, "https://open.feishu.cn/hook/x", None);
+        let c = channel(
+            NotifyChannelKind::Feishu,
+            "https://open.feishu.cn/hook/x",
+            None,
+        );
 
-        let usage = usage_notification(&[sample(1, 95.0)], 90.0);
+        let usage = usage_notification(&[sample(1, 95.0)], 90.0, false);
         let (_, usage_body) = build_request(&c, &usage, 1);
-        assert!(usage_body["content"]["text"]
-            .as_str()
-            .unwrap()
-            .contains("监控名称：值班群"));
+        assert!(
+            usage_body["content"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("监控名称：值班群")
+        );
 
-        let no_claude = no_claude_notification(&[NoClaudeSample {
-            id: 1,
-            email: Some("u1@example.com".into()),
-            model_count: 2,
-            sample_model_ids: vec!["glm-5".into(), "gpt-5.6-sol".into()],
-        }]);
+        let no_claude = no_claude_notification(
+            &[NoClaudeSample {
+                id: 1,
+                email: Some("u1@example.com".into()),
+                model_count: 2,
+                sample_model_ids: vec!["glm-5".into(), "gpt-5.6-sol".into()],
+            }],
+            2,
+        );
         let (_, no_claude_body) = build_request(&c, &no_claude, 1);
-        assert!(no_claude_body["content"]["text"]
-            .as_str()
-            .unwrap()
-            .contains("监控名称：值班群"));
+        assert!(
+            no_claude_body["content"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("监控名称：值班群")
+        );
 
-        let alert = idle_notification(IdleEvent::Alert {
-            level_minutes: 5,
-            idle_secs: 300,
-        });
+        let alert = idle_notification(
+            IdleEvent::Alert {
+                level_minutes: 5,
+                idle_secs: 300,
+            },
+            false,
+        );
         let (_, alert_body) = build_request(&c, &alert, 1);
         assert_eq!(
             alert_body["content"]["text"],
             "kiro.rs 无请求告警\n监控名称：值班群\n已连续 5 分钟没有请求日志\n触发阈值：5 分钟"
         );
 
-        let recovery = idle_notification(IdleEvent::Recovered { idle_secs: 300 });
+        let recovery = idle_notification(IdleEvent::Recovered { idle_secs: 300 }, false);
         let (_, recovery_body) = build_request(&c, &recovery, 1);
         assert_eq!(
             recovery_body["content"]["text"],
@@ -838,53 +939,71 @@ mod tests {
     }
 
     #[test]
-    fn usage_alert_fires_once_and_rearms_after_drop() {
+    fn usage_levels_retry_recover_and_rearm() {
         let m = monitor();
-        let ids: HashSet<u64> = [1, 2].into();
-
-        let due = m.usage_alerts_due(&[sample(1, 95.0), sample(2, 50.0)], &ids, 90.0);
-        assert_eq!(due.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1]);
-
-        // 发送失败（未标记）时下一轮仍然到期
-        assert_eq!(m.usage_alerts_due(&[sample(1, 95.0)], &ids, 90.0).len(), 1);
-
-        m.mark_usage_alerted([1], 1_000);
-        assert!(m.usage_alerts_due(&[sample(1, 97.0)], &ids, 90.0).is_empty());
-
-        // 计费周期重置后用量回落，再次超过时重新通知
-        assert!(m.usage_alerts_due(&[sample(1, 3.0)], &ids, 90.0).is_empty());
-        assert_eq!(m.usage_alerts_due(&[sample(1, 91.0)], &ids, 90.0).len(), 1);
+        let ids = [1].into();
+        let due = |pct| m.usage_alerts_due(&[sample(1, pct)], &ids, &[80., 90., 100.]);
+        assert!(due(79.).is_empty());
+        for (pct, threshold, recovered) in [
+            (80., 80., false),
+            (90., 90., false),
+            (100., 100., false),
+            (85., 100., true),
+            (0., 80., true),
+            (99., 90., false),
+        ] {
+            assert_eq!(due(pct).len(), 1);
+            let batch = due(pct).pop().unwrap();
+            assert_eq!((batch.threshold, batch.recovered), (threshold, recovered));
+            let note = usage_notification(&batch.samples, batch.threshold, batch.recovered);
+            assert_eq!(note.title.contains("恢复"), recovered);
+            m.mark_usage_sent(&batch, 1000);
+            assert!(due(pct).is_empty());
+        }
+        m.usage_alerts_due(&[], &ids, &[90.]);
+        assert!(due(99.).is_empty());
+        m.usage_alerts_due(&[], &HashSet::new(), &[90.]);
+        assert_eq!(due(99.).len(), 1);
     }
 
     #[test]
-    fn usage_mark_survives_missing_sample_but_not_deletion() {
-        let m = monitor();
-        m.mark_usage_alerted([1], 1_000);
-
-        // 账号被禁用：本轮没有采样，标记保留
-        let ids: HashSet<u64> = [1].into();
-        assert!(m.usage_alerts_due(&[], &ids, 90.0).is_empty());
-        assert!(m.usage_alerts_due(&[sample(1, 99.0)], &ids, 90.0).is_empty());
-
-        // 账号被删除：标记丢弃
-        m.usage_alerts_due(&[], &HashSet::new(), 90.0);
-        assert_eq!(m.usage_alerts_due(&[sample(1, 99.0)], &ids, 90.0).len(), 1);
+    fn usage_and_zero_marks_persist_across_restart() {
+        let path = std::env::temp_dir().join(format!("kiro-monitor-{}.json", uuid::Uuid::new_v4()));
+        let new = || Monitor::new(MonitorConfig::default(), Some(path.clone()), 0);
+        let m = new();
+        let ids = [7].into();
+        let due = m.usage_alerts_due(&[sample(7, 85.)], &ids, &[80., 90.]);
+        m.mark_usage_sent(&due[0], 123);
+        assert!(m.zero_available_due(0));
+        assert!(no_claude_notification(&[], 0).title.contains("可用账号为 0"));
+        m.mark_no_claude_alerted([], 123, 0);
+        let m = new();
+        assert!(!m.zero_available_due(0));
+        assert!(!m.zero_available_due(1));
+        assert!(m.zero_available_due(0));
+        assert!(
+            m.usage_alerts_due(&[sample(7, 85.)], &ids, &[80., 90.])
+                .is_empty()
+        );
+        assert_eq!(
+            m.usage_alerts_due(&[sample(7, 95.)], &ids, &[80., 90.])
+                .len(),
+            1
+        );
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
-    fn usage_marks_persist_across_restart() {
-        let dir = std::env::temp_dir().join(format!("kiro-monitor-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("monitor_alert_state.json");
-
-        let m = Monitor::new(MonitorConfig::default(), Some(path.clone()), 0);
-        m.mark_usage_alerted([7], 123);
-        drop(m);
-
-        let m = Monitor::new(MonitorConfig::default(), Some(path), 0);
-        let ids: HashSet<u64> = [7].into();
-        assert!(m.usage_alerts_due(&[sample(7, 99.0)], &ids, 90.0).is_empty());
-        std::fs::remove_dir_all(&dir).unwrap();
+    fn errors_do_not_recover_idle_alert() {
+        let m = monitor();
+        let event = m.idle_tick(1300, 0, true, &[5]).unwrap();
+        assert!(idle_notification(event, true).lines[0].contains("期间有请求报错"));
+        m.idle_mark_fired(5);
+        assert!(m.idle_tick(1330, 0, true, &[5]).is_none());
+        assert!(matches!(
+            m.idle_tick(1360, 1350, true, &[5]),
+            Some(IdleEvent::Recovered { .. })
+        ));
     }
 
     #[test]
@@ -974,17 +1093,32 @@ mod tests {
         let ids: HashSet<u64> = [1, 2].into();
 
         let due = m.no_claude_alerts_due(&[model_event(1, false), model_event(2, true)], &ids);
-        assert_eq!(due.iter().map(|e| e.credential_id).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(
+            due.iter().map(|e| e.credential_id).collect::<Vec<_>>(),
+            vec![1]
+        );
 
         // 未标记（发送失败 / 免打扰）时下一次刷新仍然到期
-        assert_eq!(m.no_claude_alerts_due(&[model_event(1, false)], &ids).len(), 1);
+        assert_eq!(
+            m.no_claude_alerts_due(&[model_event(1, false)], &ids).len(),
+            1
+        );
 
-        m.mark_no_claude_alerted([1], 1_000);
-        assert!(m.no_claude_alerts_due(&[model_event(1, false)], &ids).is_empty());
+        m.mark_no_claude_alerted([1], 1_000, 1);
+        assert!(
+            m.no_claude_alerts_due(&[model_event(1, false)], &ids)
+                .is_empty()
+        );
 
         // 模型列表重新出现 Claude 后，再次消失会重新通知
-        assert!(m.no_claude_alerts_due(&[model_event(1, true)], &ids).is_empty());
-        assert_eq!(m.no_claude_alerts_due(&[model_event(1, false)], &ids).len(), 1);
+        assert!(
+            m.no_claude_alerts_due(&[model_event(1, true)], &ids)
+                .is_empty()
+        );
+        assert_eq!(
+            m.no_claude_alerts_due(&[model_event(1, false)], &ids).len(),
+            1
+        );
     }
 
     #[test]
@@ -992,9 +1126,10 @@ mod tests {
         let m = monitor();
         let ids: HashSet<u64> = [1].into();
         // 同一批里先无后有：以最后一次为准，不通知
-        assert!(m
-            .no_claude_alerts_due(&[model_event(1, false), model_event(1, true)], &ids)
-            .is_empty());
+        assert!(
+            m.no_claude_alerts_due(&[model_event(1, false), model_event(1, true)], &ids)
+                .is_empty()
+        );
         // 同一批里重复出现只通知一次
         assert_eq!(
             m.no_claude_alerts_due(&[model_event(1, false), model_event(1, false)], &ids)
@@ -1002,24 +1137,39 @@ mod tests {
             1
         );
         // 事件到达前账号已被删除
-        assert!(m.no_claude_alerts_due(&[model_event(9, false)], &ids).is_empty());
+        assert!(
+            m.no_claude_alerts_due(&[model_event(9, false)], &ids)
+                .is_empty()
+        );
 
         // 账号删除后丢弃标记
-        m.mark_no_claude_alerted([1], 1_000);
+        m.mark_no_claude_alerted([1], 1_000, 1);
         m.no_claude_alerts_due(&[], &HashSet::new());
-        assert_eq!(m.no_claude_alerts_due(&[model_event(1, false)], &ids).len(), 1);
+        assert_eq!(
+            m.no_claude_alerts_due(&[model_event(1, false)], &ids).len(),
+            1
+        );
     }
 
     #[test]
     fn usage_and_no_claude_marks_are_independent() {
         let m = monitor();
         let ids: HashSet<u64> = [1].into();
-        m.mark_usage_alerted([1], 1_000);
-        assert_eq!(m.no_claude_alerts_due(&[model_event(1, false)], &ids).len(), 1);
-        m.mark_no_claude_alerted([1], 1_000);
+        m.mark_usage_sent(
+            &m.usage_alerts_due(&[sample(1, 95.)], &ids, &[90.])[0],
+            1000,
+        );
+        assert_eq!(
+            m.no_claude_alerts_due(&[model_event(1, false)], &ids).len(),
+            1
+        );
+        m.mark_no_claude_alerted([1], 1_000, 1);
         // 用量回落只重新武装用量告警
-        m.usage_alerts_due(&[sample(1, 10.0)], &ids, 90.0);
-        assert!(m.no_claude_alerts_due(&[model_event(1, false)], &ids).is_empty());
+        m.usage_alerts_due(&[sample(1, 10.0)], &ids, &[90.0]);
+        assert!(
+            m.no_claude_alerts_due(&[model_event(1, false)], &ids)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1042,34 +1192,50 @@ mod tests {
         let path = dir.join("monitor_alert_state.json");
 
         let m = Monitor::new(MonitorConfig::default(), Some(path.clone()), 0);
-        m.mark_no_claude_alerted([5], 123);
-        m.mark_usage_alerted([6], 123);
+        m.mark_no_claude_alerted([5], 123, 1);
+        m.mark_usage_sent(
+            &m.usage_alerts_due(&[sample(6, 99.)], &[6].into(), &[90.])[0],
+            123,
+        );
         drop(m);
 
         let m = Monitor::new(MonitorConfig::default(), Some(path), 0);
         let ids: HashSet<u64> = [5, 6].into();
-        assert!(m.no_claude_alerts_due(&[model_event(5, false)], &ids).is_empty());
-        assert!(m.usage_alerts_due(&[sample(6, 99.0)], &ids, 90.0).is_empty());
+        assert!(
+            m.no_claude_alerts_due(&[model_event(5, false)], &ids)
+                .is_empty()
+        );
+        assert!(
+            m.usage_alerts_due(&[sample(6, 99.0)], &ids, &[90.0])
+                .is_empty()
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn no_claude_notification_lists_models() {
-        let n = no_claude_notification(&[NoClaudeSample {
-            id: 3,
-            email: Some("a@example.com".into()),
-            model_count: 12,
-            sample_model_ids: vec!["glm-5".into(), "gpt-5.6-sol".into()],
-        }]);
+        let n = no_claude_notification(
+            &[NoClaudeSample {
+                id: 3,
+                email: Some("a@example.com".into()),
+                model_count: 12,
+                sample_model_ids: vec!["glm-5".into(), "gpt-5.6-sol".into()],
+            }],
+            2,
+        );
         assert!(n.title.contains("kiro.rs"));
-        assert!(n.lines[0].contains("1 个账号") && n.lines[0].contains(NO_CLAUDE_GROUP));
-        assert_eq!(n.lines[1], "#3 a@example.com：共 12 个模型（glm-5, gpt-5.6-sol 等）");
+        assert!(n.lines[0].contains("2 个"));
+        assert!(n.lines[1].contains("1 个账号") && n.lines[1].contains(NO_CLAUDE_GROUP));
+        assert_eq!(
+            n.lines[2],
+            "#3 a@example.com：共 12 个模型（glm-5, gpt-5.6-sol 等）"
+        );
     }
 
     #[test]
     fn usage_notification_caps_listed_accounts() {
         let samples: Vec<UsageSample> = (1..=25).map(|i| sample(i, 95.0)).collect();
-        let n = usage_notification(&samples, 90.0);
+        let n = usage_notification(&samples, 90.0, false);
         assert_eq!(n.lines.len(), 1 + MAX_ACCOUNTS_PER_MESSAGE + 1);
         assert!(n.lines[0].contains("25 个账号") && n.lines[0].contains("90%"));
         assert!(n.lines[1].contains("#1 u1@example.com：95 / 100（95.0%）"));

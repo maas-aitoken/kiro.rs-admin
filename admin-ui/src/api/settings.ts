@@ -177,7 +177,7 @@ export interface MonitorConfig {
   enabled: boolean
   channels: MonitorChannel[]
   usageAlertEnabled: boolean
-  usageThresholdPercent: number
+  usageThresholdsPercent: number[]
   noClaudeAlertEnabled: boolean
   idleAlertEnabled: boolean
   idleThresholdsMinutes: number[]
@@ -206,7 +206,7 @@ export interface SetMonitorConfig {
   enabled: boolean
   channels: SetMonitorChannel[]
   usageAlertEnabled: boolean
-  usageThresholdPercent: number
+  usageThresholdsPercent: number[]
   noClaudeAlertEnabled: boolean
   idleAlertEnabled: boolean
   idleThresholdsMinutes: number[]

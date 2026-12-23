@@ -375,14 +375,19 @@ pub fn usage_notification(
         fmt_number(threshold)
     )];
     for s in samples.iter().take(MAX_ACCOUNTS_PER_MESSAGE) {
-        let mut line = format!(
-            "#{} {}：{} / {}（{:.1}%）",
-            s.id,
-            s.email.as_deref().unwrap_or("未知邮箱"),
-            fmt_number(s.current_usage),
-            fmt_number(s.usage_limit),
-            s.usage_percentage
-        );
+        let email = s.email.as_deref().unwrap_or("未知邮箱");
+        let used = fmt_number(s.current_usage);
+        let limit = fmt_number(s.usage_limit);
+        let mut line = if recovered {
+            format!(
+                "#{} {email}：总额度 {limit}，已用 {used}（{:.1}%），剩余可用 {}",
+                s.id,
+                s.usage_percentage,
+                fmt_number(s.usage_limit - s.current_usage)
+            )
+        } else {
+            format!("#{} {email}：{used} / {limit}（{:.1}%）", s.id, s.usage_percentage)
+        };
         if let Some(reset) = s
             .next_reset_at
             .and_then(|ts| chrono::DateTime::from_timestamp(ts as i64, 0))
@@ -936,6 +941,16 @@ mod tests {
         let masked = mask_webhook_url("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abcdef123456");
         assert_eq!(masked, "https://qyapi.weixin.qq.com/****3456");
         assert!(!masked.contains("abcdef"));
+    }
+
+    #[test]
+    fn usage_recovery_shows_current_balance_per_account() {
+        let mut partial = sample(1, 12.5);
+        partial.usage_limit = 250.0;
+        partial.current_usage = 31.25;
+        let note = usage_notification(&[partial, sample(2, 0.0)], 80.0, true);
+        assert_eq!(note.lines[1], "#1 u1@example.com：总额度 250，已用 31.25（12.5%），剩余可用 218.75");
+        assert_eq!(note.lines[2], "#2 u2@example.com：总额度 100，已用 0（0.0%），剩余可用 100");
     }
 
     #[test]

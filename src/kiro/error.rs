@@ -8,10 +8,14 @@
 pub struct UpstreamRateLimitError {
     retry_after: Option<String>,
     local: bool,
+    budget: Option<&'static str>,
 }
 
 impl std::fmt::Display for UpstreamRateLimitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(kind) = self.budget {
+            return write!(f, "local per-account {kind} limit reached");
+        }
         f.write_str(if self.local {
             "local per-account RPM limit reached"
         } else {
@@ -87,6 +91,7 @@ impl UpstreamRateLimitError {
         Self {
             retry_after: retry_after.and_then(normalize_retry_after),
             local: false,
+            budget: None,
         }
     }
 
@@ -95,10 +100,19 @@ impl UpstreamRateLimitError {
         Self {
             retry_after: Some(retry_after_secs.max(1).to_string()),
             local: true,
+            budget: None,
         }
     }
 
-    /// 由网关本地拒绝（而不是上游返回 429）时为 true。
+    pub(crate) fn budget_limit(kind: &'static str, wait: u64) -> Self {
+        Self { budget: Some(kind), ..Self::local_rpm_limit(wait) }
+    }
+
+    pub(crate) fn budget_reason(&self) -> Option<&'static str> {
+        self.budget
+    }
+
+    /// Includes per-credential RPM, TPM and concurrency limits.
     pub fn is_local(&self) -> bool {
         self.local
     }

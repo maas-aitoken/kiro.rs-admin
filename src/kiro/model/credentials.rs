@@ -89,6 +89,8 @@ pub struct KiroCredentials {
     /// 会因缺字段被反序列化回默认 10，丢失「不限速」语义。
     #[serde(default = "default_rpm_limit")]
     pub rpm_limit: u32,
+    #[serde(flatten, skip_serializing_if = "crate::kiro::budget::Config::is_default")]
+    pub budget: crate::kiro::budget::Config,
 
     /// 负载因子（balanced 模式下的平滑加权轮询权重）。默认 10；0 视为 10。
     /// 兼容旧字段名 `weight`。
@@ -959,6 +961,23 @@ mod tests {
     }
 
     #[test]
+    fn credential_budget_round_trip_and_legacy_defaults() {
+        let legacy = KiroCredentials::from_json(r#"{"rpmLimit":7}"#).unwrap();
+        assert!(!legacy.budget.enabled());
+        assert!(!legacy.to_pretty_json().unwrap().contains("tpmLimit"));
+        let saved = KiroCredentials::from_json(
+            r#"{"rpmLimit":7,"tpmLimit":12345,"maxConcurrency":2,"tpmMonitorOnly":true,"tpmIncludeCache":true}"#
+        ).unwrap();
+        let restored = KiroCredentials::from_json(&saved.to_pretty_json().unwrap()).unwrap();
+        assert_eq!(restored.budget, saved.budget);
+        assert_eq!(restored.budget.tpm_limit, 12345);
+        assert_eq!(restored.budget.max_concurrency, 2);
+        assert!(restored.budget.tpm_monitor_only && restored.budget.tpm_include_cache);
+        assert_eq!(restored.rpm_limit, 7);
+        assert!(KiroCredentials::from_json(r#"{"tpmLimit":-1}"#).is_err());
+    }
+
+    #[test]
     fn test_rpm_limit_serde_roundtrip() {
         // 1. 缺 rpmLimit 键的旧数据 → 回退到默认 1000
         let legacy = r#"{ "accessToken": "t", "authMethod": "social" }"#;
@@ -1011,6 +1030,7 @@ mod tests {
             scopes: None,
             priority: 0,
             rpm_limit: 10,
+            budget: Default::default(),
             load_factor: 10,
             created_at: None,
             region: None,
@@ -1256,6 +1276,7 @@ mod tests {
             scopes: None,
             priority: 0,
             rpm_limit: 10,
+            budget: Default::default(),
             load_factor: 10,
             created_at: None,
             region: Some("eu-west-1".to_string()),
@@ -1300,6 +1321,7 @@ mod tests {
             scopes: None,
             priority: 0,
             rpm_limit: 10,
+            budget: Default::default(),
             load_factor: 10,
             created_at: None,
             region: None,
@@ -1427,6 +1449,7 @@ mod tests {
             scopes: None,
             priority: 3,
             rpm_limit: 10,
+            budget: Default::default(),
             load_factor: 10,
             created_at: None,
             region: Some("us-west-2".to_string()),

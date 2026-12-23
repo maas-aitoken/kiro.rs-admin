@@ -902,6 +902,26 @@ credential.proxyUrl -> config.proxyUrl -> direct
 
 <a id="load-balancing-failover"></a>
 
+## 单凭据 TPM 和并发控制
+
+在凭据管理中打开「编辑」，设置「模型请求预算」。也可以用 `PUT /api/admin/credentials/{id}` 局部更新，未传字段保持原值。默认关闭。以下配置只统计，不会因为 TPM 或并发超限而拒绝请求。
+
+```json
+{
+  "tpmLimit": 50000,
+  "tpmIncludeCache": false,
+  "maxConcurrency": 2,
+  "tpmMonitorOnly": true
+}
+```
+
+- `tpmLimit` 和 `maxConcurrency` 各自为 0 时不限。将 `tpmMonitorOnly` 切换为 false 后才执行配置的上限。原 RPM、预热和上游限流规则始终有效。
+- 计量范围为本进程内每个凭据的模型推理请求，包括流式、非流式以及联网搜索中的模型轮次。MCP 工具调用、管理接口和模型列表查询不占用该预算。进程重启后统计清空，多实例间不共享。
+- 在发往上游前，按完整输入估算值加请求的 `max_tokens` 预留。预留时还不知道缓存命中情况，可能高于最终用量。若单次预估超过上限，即使空闲也可能返回 429，需要调整请求预算或上限。估算误差也可能使结算值超过上限，不会截断已发出的响应。
+- 请求完成后按原计量数据释放预留并记入最近 60 秒的输入与输出量。`tpmIncludeCache` 决定是否加上缓存读写。未结算就取消或重试会释放预留。预算不会改写用量、积分或计费系数。
+- 达到上限时跳过对应凭据。如果没有其他合格凭据，则返回本地 HTTP 429 和 `Retry-After`。本地拒绝仍会记为失败请求，不累计客户端 Token 和积分。
+- `GET /api/admin/credentials` 返回 `tpmNonCache`、`tpmCacheRead`、`tpmCacheWrite`、`tpmReserved`、`budgetInFlight` 和 `budgetHits`。命中数按凭据的超限判定累计，包含仅统计模式下的判定，不能直接当作 HTTP 429 次数。
+
 ## 负载均衡与故障转移
 
 `loadBalancingMode` 支持：

@@ -258,7 +258,7 @@ async fn run_round(
     fallback_input_tokens: i32,
     group: Option<&str>,
     tool_compatibility_mode: ToolCompatibilityMode,
-) -> Result<(RoundOutcome, u64), Response> {
+) -> Result<(RoundOutcome, u64, Option<crate::kiro::budget::Permit>), Response> {
     let conversion = match convert_request_with_mode(payload, tool_compatibility_mode) {
         Ok(c) => c,
         Err(e) => {
@@ -305,10 +305,12 @@ async fn run_round(
         }
     };
 
-    let call_result = match provider.call_api_stream(&request_body, None, group).await {
+    let estimate = || fallback_input_tokens.max(0) as u64 + payload.max_tokens.max(0) as u64;
+    let call_result = match provider.call_api_with_retry(&request_body, true, None, group, &estimate).await {
         Ok(r) => r,
         Err(e) => {
-            hook.record(0, fallback_input_tokens, 0, 0, 0, 0.0, "error");
+            let input = if super::handlers::is_budget_rejection(&e) { 0 } else { fallback_input_tokens };
+            hook.record(0, input, 0, 0, 0, 0.0, "error");
             return Err(map_provider_error(e));
         }
     };
@@ -338,7 +340,7 @@ async fn run_round(
         )
             .into_response());
     }
-    Ok((outcome, credential_id))
+    Ok((outcome, credential_id, call_result.permit))
 }
 
 /// Feeds one round of assistant(text + web_search tool_use) + user(tool_result) back into payload.messages,
@@ -610,7 +612,7 @@ pub(super) async fn run_web_search_loop(
             &payload.messages,
             payload.tools.as_deref(),
         ) as i32;
-        let (round, credential_id) = match run_round(
+        let (round, credential_id, mut permit) = match run_round(
             &provider,
             &payload,
             &hook,
@@ -639,6 +641,9 @@ pub(super) async fn run_web_search_loop(
             &payload.model,
             round_output,
         );
+        if let Some(p) = &mut permit {
+            p.settle(round_public_input.max(0) as u64 + round_output.max(0) as u64, 0, 0);
+        }
         total_public_input += round_public_input;
         total_internal_output += round_output.max(0);
         total_credits += round.credits;

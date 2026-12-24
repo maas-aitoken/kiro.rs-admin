@@ -11,4 +11,5 @@ pub mod model;
 pub mod parser;
 pub mod provider;
 pub mod session_affinity;
+pub mod session_budget;
 pub mod token_manager;

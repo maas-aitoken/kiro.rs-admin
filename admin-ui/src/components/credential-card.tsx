@@ -69,6 +69,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { EditCredentialDialog } from "@/components/edit-credential-dialog";
+import { SessionSummary } from "@/components/session-budget";
 import { UpdateTokenDialog } from "@/components/update-token-dialog";
 import { ReloginDialog } from "@/components/relogin-dialog";
 import { CredentialFailuresDialog } from "@/components/credential-failures-dialog";
@@ -718,6 +719,7 @@ export function CredentialCard({
             </TooltipContent>
           </Tooltip>
         </TooltipProvider>
+        <SessionSummary credential={credential} compact />
       </div>
 
       {/* 关键指标（中大屏） */}
@@ -1234,6 +1236,7 @@ export function CredentialCard({
               </div>
             )}
           </dl>
+          <SessionSummary credential={credential} />
 
           {/* 余额面板 */}
           <div

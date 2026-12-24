@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import {
   Dialog,
@@ -21,6 +21,7 @@ import { useAddCredential } from '@/hooks/use-credentials'
 import { useGroupOptions } from '@/hooks/use-groups'
 import { extractErrorMessage } from '@/lib/utils'
 import { GroupMultiSelect } from '@/components/group-select'
+import { SessionLimitFields, sessionDraft, sessionSettings } from '@/components/session-budget'
 
 interface AddCredentialDialogProps {
   open: boolean
@@ -48,11 +49,17 @@ export function AddCredentialDialog({ open, onOpenChange }: AddCredentialDialogP
   const [groups, setGroups] = useState<string[]>([])
   const [sourceChannel, setSourceChannel] = useState('')
   const [rpmLimit, setRpmLimit] = useState('1000')
+  const [sessions, setSessions] = useState(() => sessionDraft())
   const [loadFactor, setLoadFactor] = useState('10')
 
   const groupOptions = useGroupOptions()
 
   const { mutate, isPending } = useAddCredential()
+
+  // 取消或关闭后，下次添加凭据不沿用未保存的拦截模式。
+  useEffect(() => {
+    if (!open) setSessions(sessionDraft())
+  }, [open])
 
   const resetForm = () => {
     setRefreshToken('')
@@ -126,6 +133,7 @@ export function AddCredentialDialog({ open, onOpenChange }: AddCredentialDialogP
         groups: groups,
         sourceChannel: sourceChannel.trim() || undefined,
         rpmLimit: rpmLimit.trim() === '' ? undefined : Number(rpmLimit),
+        sessionLimits: sessionSettings(sessions),
         loadFactor: loadFactor.trim() === '' ? undefined : Number(loadFactor),
       },
       {
@@ -252,6 +260,8 @@ export function AddCredentialDialog({ open, onOpenChange }: AddCredentialDialogP
                 滑动窗口每分钟最多请求数。默认 1000；填 0 表示不限速。
               </p>
             </div>
+
+            <SessionLimitFields value={sessions} onChange={setSessions} disabled={isPending} />
 
             {/* 均衡负载因子 */}
             <div className="space-y-2">

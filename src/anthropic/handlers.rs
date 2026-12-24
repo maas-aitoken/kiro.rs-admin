@@ -135,6 +135,10 @@ impl UsageRecordHook {
 ///
 /// `store` 为 None（未启用 Admin / trace）时所有方法都是空操作，零开销。
 pub(crate) struct RequestTracer {
+    // Keep the ingress identity even if admission fails before on_route.
+    session_id: String,
+    session_source: &'static str,
+    request_group: Option<String>,
     store: Option<SharedTraceStore>,
     trace_id: String,
     ts: String,
@@ -194,6 +198,8 @@ impl TraceUsage {
 }
 
 struct RequestTraceOptions {
+    session_id: String,
+    client_session: bool,
     key_ctx: KeyContext,
     model: String,
     is_stream: bool,
@@ -211,6 +217,13 @@ impl RequestTracer {
             meta.trace_id.clone()
         };
         Self {
+            session_id: options.session_id,
+            session_source: if options.client_session {
+                "client"
+            } else {
+                "derived"
+            },
+            request_group: options.key_ctx.group,
             store: state.trace_store.clone(),
             trace_id,
             ts: Utc::now().to_rfc3339(),
@@ -342,7 +355,12 @@ impl RequestTracer {
             credits: usage.credits,
             first_token_ms,
             stages: std::mem::take(&mut *self.stages.lock()),
-            session_id: route.as_ref().and_then(|r| r.session_id.clone()),
+            session_id: route
+                .as_ref()
+                .and_then(|r| r.session_id.clone())
+                .or_else(|| Some(self.session_id.clone())),
+            session_source: Some(self.session_source.to_string()),
+            request_group: self.request_group.clone(),
             sticky_outcome: route.as_ref().map(|r| r.sticky_outcome.to_string()),
             previous_credential_id: route.as_ref().and_then(|r| r.previous_credential_id),
             usage_source: usage.source.map(str::to_string),
@@ -389,6 +407,7 @@ fn last_attempt_outcome(tracer: &RequestTracer) -> Option<&'static str> {
         outcome::QUOTA_EXHAUSTED => outcome::QUOTA_EXHAUSTED,
         outcome::ACCOUNT_THROTTLED => outcome::ACCOUNT_THROTTLED,
         outcome::ACCOUNT_RATE_LIMITED => outcome::ACCOUNT_RATE_LIMITED,
+        outcome::LOCAL_RATE_LIMITED => outcome::LOCAL_RATE_LIMITED,
         outcome::RATE_LIMIT_BREAKER => outcome::RATE_LIMIT_BREAKER,
         outcome::AUTH_FAILED => outcome::AUTH_FAILED,
         outcome::MODEL_RESTRICTED => outcome::MODEL_RESTRICTED,
@@ -484,6 +503,10 @@ pub(super) fn map_provider_error(err: Error) -> Response {
             match rate_limit.budget_reason() {
                 Some("TPM") => "Gateway per-account TPM budget exceeded. Reduce input or max_tokens, or retry later.",
                 Some("concurrency") => "Gateway per-account concurrency limit reached. Retry later.",
+                Some("session_total") => "Local Claude session limit reached (24h).",
+                Some("session_active") => "Local Claude active session limit reached.",
+                Some("session_new") => "Local Claude new session limit reached.",
+                Some("session_concurrent") => "Local Claude concurrent session limit reached.",
                 _ => "Gateway per-account rate limit reached. Retry later.",
             }
         } else {
@@ -1303,6 +1326,8 @@ pub async fn post_messages(
     let tracer = std::sync::Arc::new(RequestTracer::new(
         &state,
         RequestTraceOptions {
+            session_id: kiro_request.conversation_state.conversation_id,
+            client_session: conversion_result.client_session,
             key_ctx: key_ctx.clone(),
             model: model.clone(),
             is_stream,
@@ -2541,6 +2566,8 @@ pub async fn post_messages_cc(
     let tracer = std::sync::Arc::new(RequestTracer::new(
         &state,
         RequestTraceOptions {
+            session_id: kiro_request.conversation_state.conversation_id,
+            client_session: conversion_result.client_session,
             key_ctx: key_ctx.clone(),
             model: model.clone(),
             is_stream,

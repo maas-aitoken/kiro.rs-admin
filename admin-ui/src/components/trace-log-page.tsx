@@ -429,6 +429,8 @@ const THINKING_MATCH_STYLE: Record<string, { label: string; variant: 'success' |
 function RouteThinkingDetail({ rec }: { rec: TraceRecord }) {
   const items: { label: string; value: React.ReactNode }[] = []
   if (rec.sessionId) items.push({ label: '会话', value: <span className="font-mono">{rec.sessionId}</span> })
+  if (rec.sessionSource) items.push({ label: '会话来源', value: rec.sessionSource === 'client' ? '客户端标识' : '内容派生' })
+  if (rec.requestGroup) items.push({ label: '请求入口组', value: rec.requestGroup })
   if (rec.stickyOutcome) {
     const prev = rec.previousCredentialId ? `（原 #${rec.previousCredentialId}）` : ''
     items.push({ label: '会话粘性', value: (STICKY_LABEL[rec.stickyOutcome] ?? rec.stickyOutcome) + prev })

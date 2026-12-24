@@ -961,6 +961,49 @@ mod tests {
     }
 
     #[test]
+    fn session_limits_default_off_and_patch_round_trip() {
+        use crate::kiro::session_budget::Mode;
+        let mut cred = KiroCredentials::from_json(r#"{"rpmLimit":7}"#).unwrap();
+        assert_eq!(cred.budget.session_limits.mode, Mode::Off);
+        assert!(!cred.to_pretty_json().unwrap().contains("sessionLimits"));
+        cred.budget.apply(
+            serde_json::from_str(
+                r#"{"sessionLimits":{"totalLimit":16,"activeWindowSecs":90,"newLimit":2}}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(cred.budget.session_limits.mode, Mode::Off);
+        cred.budget.apply(
+            serde_json::from_str(
+                r#"{"sessionLimits":{"mode":"monitor","newWindowSecs":60,"queueTimeoutSecs":0}}"#,
+            )
+            .unwrap(),
+        );
+        cred.budget
+            .apply(serde_json::from_str(r#"{"maxConcurrency":2}"#).unwrap());
+        let restored = KiroCredentials::from_json(&cred.to_pretty_json().unwrap()).unwrap();
+        assert_eq!(restored.budget, cred.budget);
+        assert_eq!(restored.budget.session_limits.mode, Mode::Monitor);
+        assert_eq!(restored.budget.session_limits.total_limit, 16);
+        for bad in [
+            r#"{"mode":"all"}"#,
+            r#"{"activeWindowSecs":0}"#,
+            r#"{"newWindowSecs":86401}"#,
+            r#"{"newLimit":-1}"#,
+            r#"{"totalLimit":65536}"#,
+            r#"{"queueTimeoutSecs":601}"#,
+            r#"{"newLmit":5}"#,
+        ] {
+            let json = format!(r#"{{"sessionLimits":{bad}}}"#);
+            assert!(KiroCredentials::from_json(&json).is_err(), "{bad}");
+            assert!(
+                serde_json::from_str::<crate::kiro::budget::Patch>(&json).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn credential_budget_round_trip_and_legacy_defaults() {
         let legacy = KiroCredentials::from_json(r#"{"rpmLimit":7}"#).unwrap();
         assert!(!legacy.budget.enabled());

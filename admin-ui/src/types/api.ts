@@ -6,8 +6,45 @@ export interface CredentialsStatusResponse {
   credentials: CredentialStatusItem[]
 }
 
+export interface SessionLimits {
+  mode: 'off' | 'monitor' | 'enforce'
+  totalLimit: number
+  activeLimit: number
+  activeWindowSecs: number
+  newLimit: number
+  newWindowSecs: number
+  concurrentLimit: number
+  queueTimeoutSecs: number
+}
+
+export interface SessionStats {
+  total24h: number
+  active15m: number
+  active60m: number
+  active: number
+  new5m: number
+  new15m: number
+  newInWindow: number
+  concurrent: number
+  inFlightRequests: number
+  peakConcurrent: number
+  peakRequests: number
+  totalHits: number
+  activeHits: number
+  newHits: number
+  concurrentHits: number
+  wouldBlock: number
+  rejected: number
+  evictions: number
+  queued: number
+  queueTimeouts: number
+  waiting: number
+}
+
 // 单个凭据状态
 export interface CredentialStatusItem {
+  sessionLimits?: SessionLimits
+  sessionStats?: SessionStats
   id: number
   priority: number
   /** 每分钟请求数上限（0 = 不限速） */
@@ -152,6 +189,7 @@ export interface SetPriorityRequest {
 
 // 添加凭据请求
 export interface AddCredentialRequest {
+  sessionLimits?: Partial<SessionLimits>
   refreshToken?: string
   accessToken?: string
   profileArn?: string
@@ -199,6 +237,7 @@ export interface AddCredentialResponse {
 
 // 更新凭据请求（字段为 undefined 表示不修改，空字符串表示清除）
 export interface UpdateCredentialRequest {
+  sessionLimits?: Partial<SessionLimits>
   email?: string
   proxyUrl?: string
   proxyUsername?: string
@@ -684,6 +723,8 @@ export interface TraceRecord {
   attempts: TraceAttempt[]
   /** 会话 ID（会话粘性的键） */
   sessionId?: string | null
+  sessionSource?: 'client' | 'derived' | null
+  requestGroup?: string | null
   /** 会话粘性结果：hit / miss_first / miss_unavailable / off */
   stickyOutcome?: string | null
   /** 粘性未命中时原绑定的凭据 */

@@ -146,6 +146,12 @@ pub struct TraceRecord {
     /// 发给上游的 conversationId（会话粘性的键）
     #[serde(default)]
     pub session_id: Option<String>,
+    /// 来源为 client 或 derived。老记录留空。
+    #[serde(default)]
+    pub session_source: Option<String>,
+    /// 请求到达时的入口组，未选号或后续修改分组时仍可追溯。
+    #[serde(default)]
+    pub request_group: Option<String>,
     /// 会话粘性路由结果（hit / miss_first / miss_unavailable / off）。None = 老记录 / 未走选号。
     #[serde(default)]
     pub sticky_outcome: Option<String>,
@@ -301,9 +307,11 @@ pub struct TraceQuery {
     pub model: Option<String>,
     /// 仅返回非 success
     pub only_failed: bool,
-    /// 按账号分组筛选：只返回最终凭据属于这些 id 的 trace。
+    /// 按账号分组筛选：已选号的记录按最终凭据匹配。
     /// 由 handler 层在查询前根据 group 参数转换为凭据 id 白名单填入。
     pub credential_ids: Option<Vec<u64>>,
+    /// 选号前本地拒绝时没有最终凭据，改用请求当时的入口组。
+    pub unassigned_group: Option<String>,
     /// 会话 id 精确匹配
     pub session_id: Option<String>,
     /// 客户端 IP 精确匹配
@@ -381,7 +389,7 @@ impl TraceStore {
         // (列名, 定义) —— 与 SCHEMA 中新增列保持一致
         // 注意 key_source 不带 NOT NULL：老库已有行需先以 NULL 添加再回填（SQLite ALTER ADD COLUMN
         // NOT NULL 不带常量 DEFAULT 时无法对已有行赋值）。新插入永远写入合法值。
-        let columns: [(&str, &str); 21] = [
+        let columns = [
             ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
             ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
             ("cache_creation_tokens", "INTEGER NOT NULL DEFAULT 0"),
@@ -391,6 +399,8 @@ impl TraceStore {
             ("key_source", "TEXT"),
             ("stages", "TEXT"),
             ("session_id", "TEXT"),
+            ("session_source", "TEXT"),
+            ("request_group", "TEXT"),
             ("sticky_outcome", "TEXT"),
             ("previous_credential_id", "INTEGER"),
             ("usage_source", "TEXT"),
@@ -474,9 +484,10 @@ impl TraceStore {
                  credits, first_token_ms, stages, \
                  session_id, sticky_outcome, previous_credential_id, usage_source, client_ip, \
                  client_effort, upstream_effort, returned_thinking_mode, returned_thinking_chars, \
-                 thinking_match, stop_reason, input_estimate_uniform, input_estimate_by_model) \
+                 thinking_match, stop_reason, input_estimate_uniform, input_estimate_by_model, \
+                 session_source, request_group) \
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,\
-                 ?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34)",
+                 ?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36)",
                 rusqlite::params![
                     rec.trace_id,
                     rec.ts,
@@ -517,6 +528,8 @@ impl TraceStore {
                     rec.stop_reason,
                     rec.input_estimate_uniform.map(|v| v as i64),
                     rec.input_estimate_by_model.map(|v| v as i64),
+                    rec.session_source,
+                    rec.request_group,
                 ],
             )?;
             // 用「发射顺序下标」作为 attempt 主键分量，而非 provider 的重试轮次计数：
@@ -609,18 +622,22 @@ impl TraceStore {
             params.push(Box::new(m.clone()));
         }
         if let Some(ids) = &q.credential_ids {
-            if ids.is_empty() {
-                // 空白名单 = 该分组下无凭据 → 强制零匹配
-                clauses.push("1=0".to_string());
+            let assigned = if ids.is_empty() {
+                "1=0".to_string()
             } else {
                 let placeholders: Vec<&str> = ids.iter().map(|_| "?").collect();
-                clauses.push(format!(
-                    "final_credential_id IN ({})",
-                    placeholders.join(",")
-                ));
                 for id in ids {
                     params.push(Box::new(*id as i64));
                 }
+                format!("final_credential_id IN ({})", placeholders.join(","))
+            };
+            if let Some(group) = &q.unassigned_group {
+                clauses.push(format!(
+                    "({assigned} OR (final_credential_id = 0 AND request_group = ?))"
+                ));
+                params.push(Box::new(group.clone()));
+            } else {
+                clauses.push(assigned);
             }
         }
         if let Some(sid) = &q.session_id {
@@ -670,7 +687,8 @@ impl TraceStore {
              input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, credits, first_token_ms, stages, \
              session_id, sticky_outcome, previous_credential_id, usage_source, client_ip, \
              client_effort, upstream_effort, returned_thinking_mode, returned_thinking_chars, \
-             thinking_match, stop_reason, input_estimate_uniform, input_estimate_by_model \
+             thinking_match, stop_reason, input_estimate_uniform, input_estimate_by_model, \
+             session_source, request_group \
              FROM traces {} ORDER BY ts_epoch DESC LIMIT {} OFFSET {}",
             where_sql, limit, q.offset
         );
@@ -715,6 +733,8 @@ impl TraceStore {
                 stop_reason: row.get(30)?,
                 input_estimate_uniform: row.get::<_, Option<i64>>(31)?.map(|v| v as u64),
                 input_estimate_by_model: row.get::<_, Option<i64>>(32)?.map(|v| v as u64),
+                session_source: row.get(33)?,
+                request_group: row.get(34)?,
                 attempts: Vec::new(),
             })
         })?;
@@ -955,6 +975,8 @@ CREATE TABLE IF NOT EXISTS traces (
     first_token_ms    INTEGER,
     stages            TEXT,
     session_id        TEXT,
+    session_source    TEXT,
+    request_group     TEXT,
     sticky_outcome    TEXT,
     previous_credential_id INTEGER,
     usage_source      TEXT,
@@ -1061,6 +1083,8 @@ mod tests {
                 },
             ],
             session_id: Some(format!("sess-{}", input.trace_id)),
+            session_source: Some("derived".to_string()),
+            request_group: Some("test-group".to_string()),
             sticky_outcome: Some("miss_first".to_string()),
             previous_credential_id: None,
             usage_source: Some(usage_source::SIMULATED.to_string()),
@@ -1241,6 +1265,35 @@ mod tests {
     }
 
     #[test]
+    fn group_filter_includes_matching_unassigned_requests_only() {
+        let store = mem_store();
+        for (id, group) in [(0, "a"), (0, "b"), (10, "a"), (11, "b")] {
+            let mut row = sample(TraceSample {
+                trace_id: &format!("row-{id}-{group}"),
+                status: "error",
+                credential_id: id,
+                model: "m",
+            });
+            row.request_group = Some(group.to_owned());
+            store.insert(&row);
+        }
+        let mut q = TraceQuery {
+            credential_ids: Some(vec![11]),
+            unassigned_group: Some("a".to_owned()),
+            limit: 50,
+            ..Default::default()
+        };
+        let (rows, total) = store.query_paged(&q);
+        assert_eq!(total, 2);
+        assert!(rows.iter().any(|r| r.trace_id == "row-0-a"));
+        assert!(rows.iter().any(|r| r.trace_id == "row-11-b"));
+        q.credential_ids = Some(vec![]);
+        assert_eq!(store.query_paged(&q).1, 1);
+        q.unassigned_group = None;
+        assert_eq!(store.query_paged(&q).1, 0);
+    }
+
+    #[test]
     fn cleanup_removes_old() {
         let store = mem_store();
         store.insert(&sample(TraceSample {
@@ -1349,6 +1402,8 @@ mod tests {
         let all = store.query(&TraceQuery { limit: 50, ..Default::default() });
         let a = all.iter().find(|r| r.trace_id == "a").unwrap();
         assert_eq!(a.session_id.as_deref(), Some("sess-a"));
+        assert_eq!(a.session_source.as_deref(), Some("derived"));
+        assert_eq!(a.request_group.as_deref(), Some("test-group"));
         assert_eq!(a.usage_source.as_deref(), Some(usage_source::SIMULATED));
         assert_eq!(a.input_estimate_uniform, Some(66_000));
         assert_eq!(a.input_estimate_by_model, Some(102_600));
@@ -1404,6 +1459,8 @@ mod tests {
             .collect();
         for name in [
             "session_id",
+            "session_source",
+            "request_group",
             "client_ip",
             "thinking_match",
             "stop_reason",

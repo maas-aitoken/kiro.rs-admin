@@ -3190,6 +3190,259 @@ mod rate_limit_classification_tests {
     }
 
     #[tokio::test]
+    async fn claude_session_limits_are_local_and_survive_stream_cancellation() {
+        let (addr, seen) = serve(Arc::new(|_, _| (200, "ok".into()))).await;
+        let provider = provider(addr, priority_config(serde_json::json!({})), &[1, 2]);
+        let body = |id: &str, model: &str| {
+            serde_json::json!({"conversationState":{
+                "conversationId": id, "currentMessage":{"userInputMessage":{"modelId":model}}
+            }})
+            .to_string()
+        };
+        let a = body("a", "claude-sonnet-4.6");
+        let b = body("b", "claude-opus-4.6");
+        let stream = provider
+            .call_api_with_retry(&a, true, None, None, &|| {
+                panic!("statistics must not trigger TPM estimates")
+            })
+            .await
+            .unwrap();
+        let manager = provider.token_manager();
+        let limit = |id| {
+            let cfg = serde_json::from_str(
+                r#"{"sessionLimits":{"mode":"enforce","concurrentLimit":1}}"#,
+            )
+            .unwrap();
+            manager
+                .update_credential(id, None, None, None, None, None, None, None, cfg)
+                .unwrap();
+        };
+        limit(1);
+        let second = provider.call_api(&a, None, None).await.unwrap();
+        let stats = entry_of(&provider, 1).budget_stats.session_stats;
+        assert_eq!(
+            (stats.in_flight_requests, stats.concurrent, stats.total24h),
+            (2, 1, 1)
+        );
+        drop(second);
+        // "b" is new on #1, whose only slot "a" holds: #1 refuses and #2 serves it.
+        let b_stream = provider
+            .call_api_with_retry(&b, true, None, None, &|| {
+                panic!("statistics must not trigger TPM estimates")
+            })
+            .await
+            .unwrap();
+        assert_eq!(*seen.lock(), vec![1, 1, 2]);
+        let (s1, s2) = (
+            entry_of(&provider, 1).budget_stats.session_stats,
+            entry_of(&provider, 2).budget_stats.session_stats,
+        );
+        assert_eq!((s1.rejected, s1.total24h), (1, 1));
+        assert_eq!((s2.concurrent, s2.total24h), (1, 1));
+        // Once every account is full the caller gets a local 429.
+        limit(2);
+        let c = body("c", "claude-opus-4.6");
+        let sink = RecordingSink::default();
+        let e = provider
+            .call_api(&c, Some(&sink), None)
+            .await
+            .err()
+            .unwrap();
+        let err = e
+            .downcast_ref::<crate::kiro::error::UpstreamRateLimitError>()
+            .unwrap();
+        assert!(err.is_local());
+        assert_eq!(err.budget_reason(), Some("session_concurrent"));
+        assert_eq!(err.retry_after(), Some("1"));
+        assert_eq!(sink.attempts.lock()[0].2, outcome::LOCAL_RATE_LIMITED);
+        assert_eq!(*seen.lock(), vec![1, 1, 2]);
+        // Non-Claude models bypass session accounting.
+        provider
+            .call_api(&body("c", "glm-5"), None, None)
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().len(), 4);
+        drop((stream, b_stream));
+        for id in [1, 2] {
+            assert_eq!(
+                entry_of(&provider, id).budget_stats.session_stats.concurrent,
+                0
+            );
+        }
+        provider.call_api(&c, None, None).await.unwrap();
+        let total: usize = [1, 2]
+            .map(|id| entry_of(&provider, id).budget_stats.session_stats.total24h)
+            .iter()
+            .sum();
+        assert_eq!(total, 3);
+        for id in [1, 2] {
+            assert_eq!(entry_of(&provider, id).failure_count, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn known_claude_session_waits_on_its_account_instead_of_moving() {
+        let (addr, seen) = serve(Arc::new(|_, _| (200, "ok".into()))).await;
+        let provider = Arc::new(provider(
+            addr,
+            priority_config(serde_json::json!({})),
+            &[1, 2],
+        ));
+        let body = |id: &str| {
+            serde_json::json!({"conversationState":{
+                "conversationId": id,
+                "currentMessage":{"userInputMessage":{"modelId":"claude-sonnet-4.6"}}
+            }})
+            .to_string()
+        };
+        let (a, b) = (body("a"), body("b"));
+        provider.call_api(&b, None, None).await.unwrap();
+        let cfg = serde_json::from_str(
+            r#"{"sessionLimits":{"mode":"enforce","concurrentLimit":1,"queueTimeoutSecs":30}}"#,
+        )
+        .unwrap();
+        provider
+            .token_manager()
+            .update_credential(1, None, None, None, None, None, None, None, cfg)
+            .unwrap();
+        let holder = provider
+            .call_api_with_retry(&a, true, None, None, &|| 0)
+            .await
+            .unwrap();
+        let waiter = {
+            let provider = provider.clone();
+            tokio::spawn(async move { provider.call_api(&b, None, None).await.map(drop) })
+        };
+        while entry_of(&provider, 1).budget_stats.session_stats.waiting == 0 {
+            tokio::task::yield_now().await;
+        }
+        drop(holder);
+        waiter.await.unwrap().unwrap();
+        assert_eq!(*seen.lock(), vec![1, 1, 1]);
+        let s = entry_of(&provider, 1).budget_stats.session_stats;
+        assert_eq!((s.queued, s.queue_timeouts, s.rejected), (1, 0, 0));
+        assert_eq!(
+            entry_of(&provider, 2).budget_stats.session_stats.total24h,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_session_http_admission_keeps_trace_and_billing_separate() {
+        use crate::admin::{ClientKeyManager, TraceStore, trace_db::TraceQuery};
+
+        let (addr, seen) = serve(Arc::new(|_, _| (200, hello_stream()))).await;
+        let provider = Arc::new(provider(addr, priority_config(serde_json::json!({})), &[1]));
+        let manager = provider.token_manager();
+        let configure = |mode: &str| {
+            let patch = serde_json::from_value(serde_json::json!({
+                "sessionLimits": {"mode": mode, "newLimit": 1, "newWindowSecs": 600}
+            }))
+            .unwrap();
+            manager
+                .update_credential(
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(vec!["test-group".to_owned()]),
+                    None,
+                    None,
+                    patch,
+                )
+                .unwrap();
+        };
+        let keys = Arc::new(ClientKeyManager::new());
+        let test_key = keys.create("test".into(), None, Some("test-group".into()));
+        let store = Arc::new(TraceStore::open_in_memory().unwrap());
+        let app = crate::anthropic::create_router(
+            Some(provider.clone()),
+            false,
+            Default::default(),
+            Some(keys.clone()),
+            None,
+            None,
+            None,
+            Some(store.clone()),
+            None,
+            None,
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let send = |path: &str, stream: bool, content: &str| {
+            client
+                .post(format!("http://{addr}{path}"))
+                .header("x-api-key", &test_key.key)
+                .json(&serde_json::json!({
+                    "model": "claude-sonnet-4-6", "max_tokens": 32, "stream": stream,
+                    "messages": [{"role":"user","content":content}]
+                }))
+        };
+        configure("off");
+        let r = send("/v1/messages", false, "one").send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(r.text().await.unwrap().contains("hello"));
+        configure("monitor");
+        let r = send("/cc/v1/messages", true, "two").send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(r.text().await.unwrap().contains("hello"));
+        let s = entry_of(&provider, 1).budget_stats.session_stats;
+        assert_eq!((s.new5m, s.would_block, s.concurrent), (2, 1, 0));
+
+        configure("enforce");
+        let before = keys.list().remove(0);
+        let sid = "00000000-0000-4000-8000-000000000001";
+        for (path, stream) in [("/cc/v1/messages", true), ("/v1/messages", false)] {
+            let r = send(path, stream, "three")
+                .header("x-session-id", sid)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 429);
+            assert!(
+                r.headers()["retry-after"]
+                    .to_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+                    > 0
+            );
+            assert!(r.text().await.unwrap().contains("new session"));
+        }
+        assert_eq!(*seen.lock(), vec![1, 1]);
+        let after = keys.list().remove(0);
+        assert_eq!(before.total_input_tokens, after.total_input_tokens);
+        assert_eq!(before.total_credits, after.total_credits);
+        let (rows, total) = store.query_paged(&TraceQuery {
+            error_type: Some("local_rate_limited".into()),
+            session_id: Some(sid.into()),
+            limit: 5,
+            ..Default::default()
+        });
+        assert_eq!((rows.len(), total), (2, 2));
+        for r in rows {
+            assert_eq!(r.request_group.as_deref(), Some("test-group"));
+            assert_eq!(r.session_source.as_deref(), Some("client"));
+            assert_eq!(
+                (r.final_credential_id, r.input_tokens, r.credits),
+                (0, 0, 0.0)
+            );
+            assert!(r.error_message.unwrap().contains("session_new"));
+        }
+        let r = send("/v1/messages", false, "one").send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let s = entry_of(&provider, 1).budget_stats.session_stats;
+        assert_eq!(
+            (s.total24h, s.new_hits, s.rejected, s.concurrent),
+            (2, 3, 2, 0)
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn full_budget_skips_credential_without_upstream_attempt() {
         let (addr, seen) = serve(Arc::new(|_, _| (200, "ok".into()))).await;
         let provider = provider(addr, serde_json::json!({}), &[1,2]);

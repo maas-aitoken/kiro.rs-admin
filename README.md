@@ -922,6 +922,45 @@ credential.proxyUrl -> config.proxyUrl -> direct
 - 达到上限时跳过对应凭据。如果没有其他合格凭据，则返回本地 HTTP 429 和 `Retry-After`。本地拒绝仍会记为失败请求，不累计客户端 Token 和积分。
 - `GET /api/admin/credentials` 返回 `tpmNonCache`、`tpmCacheRead`、`tpmCacheWrite`、`tpmReserved`、`budgetInFlight` 和 `budgetHits`。命中数按凭据的超限判定累计，包含仅统计模式下的判定，不能直接当作 HTTP 429 次数。
 
+## Claude 会话统计与限制
+
+在「凭据管理」查看每个凭据的 Claude 会话，展开「窗口与峰值」查看详情。添加或编辑凭据时可以设置「Claude 会话限制」。默认持续统计，所有上限均为 0，模式为 `off`。可通过 `PUT /api/admin/credentials/{id}` 局部更新 `sessionLimits`，未传字段保持原值。
+
+```json
+{
+  "sessionLimits": {
+    "mode": "off",
+    "totalLimit": 0,
+    "activeLimit": 0,
+    "activeWindowSecs": 3600,
+    "newLimit": 0,
+    "newWindowSecs": 300,
+    "concurrentLimit": 0,
+    "queueTimeoutSecs": 30
+  }
+}
+```
+
+| 字段 | 行为 |
+| --- | --- |
+| `mode` | `off` 统计会话但不比较上限，`monitor` 额外统计超限并继续放行，`enforce` 执行上限 |
+| `totalLimit` | 最近 24 小时内准入过的不同会话数，已存在的 ID 可继续使用 |
+| `activeLimit` | 最近 `activeWindowSecs` 秒内的不同 ID 数，久未使用的会话再次活跃时需有空位 |
+| `newLimit` | 最近 `newWindowSecs` 秒内首次准入的不同 ID 数。近 24 小时内见过的 ID 再次请求不增加计数 |
+| `concurrentLimit` | 在途的不同会话数。同一会话同时发出多个请求只占一个会话槽，原有请求并发限制仍单独执行 |
+| `queueTimeoutSecs` | 已在本凭据上的会话遇到并发满时的最长排队秒数，0 表示不排队 |
+
+各上限范围为 0 至 65535，0 表示不限。两个窗口均为 1 至 86400 秒的整数，左端点到期即释放。排队超时为 0 至 600 秒。修改窗口或模式会沿用已有历史。模拟命中反映实际放行流量下的判断，后续请求仍能复用模拟超限的 ID。
+
+上限只约束本凭据最近 24 小时没出现过的会话。已有会话不受总量、新增和活跃上限影响，不会因为这些上限被挤到其他凭据。并发会话满时，已有会话在本凭据排队，有会话结束就立即重试。超过 `queueTimeoutSecs` 仍没有空位时，才按新会话的方式改用其他凭据。
+
+- 会话按转换后的 Claude 模型请求的 `conversationState.conversationId` 去重，独立于粘性开关。凭据准入时记录，包含后续上游失败的尝试。同凭据重试不会重复新增会话。流式和非流式请求在完成、出错或取消时释放在途计数。管理接口、MCP 工具请求和非 Claude 模型不占会话配额。
+- 新会话在某个凭据超限时，与 TPM 预算一样跳过该凭据，改用本实例其他合格凭据。所有凭据都超限时才返回本地 HTTP 429 和 `Retry-After`，取各凭据中最短的等待时间。等待时间按当前窗口估算，并发超限提示 1 秒。拒绝和排队不增加会话、RPM、Token 预留或积分。配置独立于 `tpmMonitorOnly`。
+- 本地 429 返回给上游网关后，是否改投其他渠道由网关的重试设置决定。改投后，该会话在新实例上按新会话计算。
+- `GET /api/admin/credentials` 的 `sessionStats` 包含 `total24h`、`active15m`、`active60m`、`new5m`、`new15m`、配置窗口值 `active` 和 `newInWindow`、在途会话与请求及各自峰值。每条规则独立累计命中。一次准入判定即使命中多条规则也只累计一次 `wouldBlock` 或 `rejected`。`queued` 为排队过的请求数，`queueTimeouts` 为排队超时数（同时计入 `rejected`），`waiting` 为当前排队数。一个请求排队期间的多次重试只计一次。
+- 配置沿用凭据文件的保存机制。会话统计仅在本实例内存中，重启后清空，各实例之间不共享。每个凭据保留最近 65536 个不同 ID 的摘要，超出时淘汰最久未使用的条目并累计 `evictions`。淘汰可能使会话数偏低或让旧会话被视作新增。
+- 常规 Messages 请求日志在选号前保留会话 ID 和入口组 `requestGroup`，`sessionSource` 区分客户端提供的标识（`client`）和内容派生（`derived`）。本地限流记录为 `local_rate_limited`，在没有上游尝试时最终凭据为 0。旧记录无法补全缺失的字段。
+
 ## 负载均衡与故障转移
 
 `loadBalancingMode` 支持：

@@ -3090,11 +3090,32 @@ impl MultiTokenManager {
             };
 
             // Reserve before token refresh or dispatch. Do not hold entries while estimating.
-            let permit = if let Some(estimate) = estimate.filter(|_| credentials.budget.enabled()) {
-                let amount = if credentials.budget.tpm_limit > 0 { estimate() } else { 0 };
-                let meter = self.entries.lock().iter().find(|e| e.id == id)
-                    .map(|e| e.budget_meter.clone()).ok_or_else(|| anyhow::anyhow!("credential removed"))?;
-                match meter.reserve(credentials.budget, amount) {
+            let claude_session = session.filter(|id| {
+                !id.is_empty() && model.is_some_and(|m| is_claude_model(&m.to_ascii_lowercase()))
+            });
+            let permit = if let Some(estimate) =
+                estimate.filter(|_| credentials.budget.enabled() || claude_session.is_some())
+            {
+                let amount = if credentials.budget.tpm_limit > 0 {
+                    estimate()
+                } else {
+                    0
+                };
+                let meter = self
+                    .entries
+                    .lock()
+                    .iter()
+                    .find(|e| e.id == id)
+                    .map(|e| e.budget_meter.clone())
+                    .ok_or_else(|| anyhow::anyhow!("credential removed"))?;
+                // Session caps never refuse a session this account already serves
+                // (it waits for a slot instead), so moving on only affects sessions
+                // that are new here. Like the token budget, the caller sees a 429
+                // only when every candidate is full.
+                match meter
+                    .acquire(credentials.budget, amount, claude_session)
+                    .await
+                {
                     Ok(permit) => Some(permit),
                     Err(reason) => {
                         if blocked.is_none_or(|(_, wait)| reason.1 < wait) {
@@ -4042,7 +4063,7 @@ impl MultiTokenManager {
                     priority: e.credentials.priority,
                     rpm_limit: e.credentials.rpm_limit,
                     budget: e.credentials.budget,
-                    budget_stats: e.budget_meter.stats(),
+                    budget_stats: e.budget_meter.stats_for(e.credentials.budget),
                     load_factor: e.credentials.effective_load_factor(),
                     created_at: e.credentials.created_at.clone(),
                     in_flight: e.in_flight,

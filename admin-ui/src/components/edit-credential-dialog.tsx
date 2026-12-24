@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { toast } from 'sonner'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -25,6 +25,7 @@ import { useGroupOptions } from '@/hooks/use-groups'
 import { getProxyPool } from '@/api/credentials'
 import { extractErrorMessage, maskProxyUrl } from '@/lib/utils'
 import { GroupMultiSelect } from '@/components/group-select'
+import { SessionLimitFields, sessionDraft, sessionSettings } from '@/components/session-budget'
 import type { CredentialStatusItem } from '@/types/api'
 
 interface EditCredentialDialogProps {
@@ -50,6 +51,8 @@ export function EditCredentialDialog({
   const [maxConcurrency, setMaxConcurrency] = useState('0')
   const [includeCache, setIncludeCache] = useState(false)
   const [monitorOnly, setMonitorOnly] = useState(false)
+  const [sessions, setSessions] = useState(() => sessionDraft(credential.sessionLimits))
+  const editingId = useRef<number | null>(null)
   const [manualMode, setManualMode] = useState(false)
 
   const groupOptions = useGroupOptions()
@@ -60,9 +63,12 @@ export function EditCredentialDialog({
     enabled: open,
   })
 
-  // 每次打开时重置表单为当前凭据值
+  // 凭据每 30 秒刷新一次。只在新打开或切换凭据时初始化，避免覆盖正在编辑的设置。
   useEffect(() => {
-    if (open) {
+    if (!open) {
+      editingId.current = null
+    } else if (editingId.current !== credential.id) {
+      editingId.current = credential.id
       setEmail(credential.email ?? '')
       setProxyUrl(credential.proxyUrl ?? '')
       setProxyUsername('')
@@ -74,6 +80,7 @@ export function EditCredentialDialog({
       setMaxConcurrency(String(credential.maxConcurrency ?? 0))
       setIncludeCache(credential.tpmIncludeCache ?? false)
       setMonitorOnly(credential.tpmMonitorOnly ?? false)
+      setSessions(sessionDraft(credential.sessionLimits))
       setLoadFactor(String(credential.loadFactor ?? 10))
       setManualMode(false)
     }
@@ -99,6 +106,7 @@ export function EditCredentialDialog({
           tpmIncludeCache: includeCache,
           tpmMonitorOnly: monitorOnly,
           maxConcurrency: Number(maxConcurrency),
+          sessionLimits: credential.sessionLimits ? sessionSettings(sessions) : undefined,
           loadFactor: loadFactor.trim() === '' ? undefined : Number(loadFactor),
         },
       },
@@ -213,7 +221,7 @@ export function EditCredentialDialog({
                     value={tpm} onChange={e => setTpm(e.target.value)} disabled={isPending} />
                 </label>
                 <label className="space-y-1 text-sm">
-                  <span>最大并发数</span>
+                  <span>最大请求并发数</span>
                   <Input id="maxConcurrency" type="number" required min={0} max={4294967295}
                     value={maxConcurrency} onChange={e => setMaxConcurrency(e.target.value)} disabled={isPending} />
                 </label>
@@ -226,13 +234,17 @@ export function EditCredentialDialog({
               <label className="flex items-center gap-2 text-sm">
                 <input type="checkbox" checked={monitorOnly} disabled={isPending}
                   onChange={e => setMonitorOnly(e.target.checked)} />
-                仅统计，不执行 TPM 和并发限制
+                仅统计，不执行 TPM 和请求并发限制
               </label>
               <p className="text-xs text-muted-foreground">
                 0 表示不限。按凭据统计最近 60 秒。发送前按完整输入估算值加 max_tokens 预留，
                 完成后按实际用量校正。预留超过上限可能触发本地 429。此设置不改变计费。
               </p>
             </fieldset>
+
+            {credential.sessionLimits && (
+              <SessionLimitFields value={sessions} onChange={setSessions} disabled={isPending} />
+            )}
 
             {/* 均衡负载因子 */}
             <div className="space-y-2">

@@ -1722,6 +1722,7 @@ pub async fn list_traces(
             .map(|s| s == "true" || s == "1")
             .unwrap_or(false),
         credential_ids,
+        unassigned_group: group,
         session_id: params
             .get("sessionId")
             .map(|s| s.trim().to_string())
@@ -1818,6 +1819,8 @@ pub async fn list_traces(
                 "firstTokenMs": r.first_token_ms,
                 "stages": r.stages,
                 "sessionId": r.session_id,
+                "sessionSource": r.session_source,
+                "requestGroup": r.request_group,
                 "stickyOutcome": r.sticky_outcome,
                 "previousCredentialId": r.previous_credential_id,
                 "usageSource": r.usage_source,

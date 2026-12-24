@@ -922,6 +922,8 @@ pub(crate) fn compute_thinking_match(
 /// 转换结果
 #[derive(Debug)]
 pub struct ConversionResult {
+    /// True when the client supplied an ID through metadata or a supported header.
+    pub client_session: bool,
     /// 转换后的 Kiro 请求
     pub conversation_state: ConversationState,
     /// 工具名称映射（短名称 → 原始名称），仅当存在超长工具名时非空
@@ -1041,12 +1043,16 @@ pub(crate) fn derive_conversation_id(req: &MessagesRequest) -> String {
 }
 
 /// 解析请求的稳定会话 ID（优先 `metadata.user_id` 中的 session UUID，回退到内容派生 ID）。
-pub(crate) fn resolve_conversation_id(req: &MessagesRequest) -> String {
-    req.metadata
+fn resolve_conversation_id(req: &MessagesRequest) -> (String, bool) {
+    match req
+        .metadata
         .as_ref()
         .and_then(|m| m.user_id.as_ref())
         .and_then(|user_id| extract_session_id(user_id))
-        .unwrap_or_else(|| derive_conversation_id(req))
+    {
+        Some(id) => (id, true),
+        None => (derive_conversation_id(req), false),
+    }
 }
 
 /// 由 conversationId 确定性派生 agentContinuationId（UUID v5，命名空间固定）。
@@ -1161,7 +1167,7 @@ pub fn convert_request_with_mode(
     // 优先从 metadata.user_id 中提取 session UUID 作为 conversationId；
     // 没有会话 id 时按内容派生稳定 id（系统提示 + 第一条 user 消息），不再每次随机：
     // 随机 id 让按会话固定凭据的粘性路由永远不命中。
-    let conversation_id = resolve_conversation_id(req);
+    let (conversation_id, client_session) = resolve_conversation_id(req);
     // agentContinuationId 从 conversationId 确定性派生，同一会话的请求体在会话 id 之外保持一致。
     let agent_continuation_id = derive_agent_continuation_id(&conversation_id);
 
@@ -1282,6 +1288,7 @@ pub fn convert_request_with_mode(
         describe_upstream_thinking(req, &model_id, additional_model_request_fields.as_ref());
 
     Ok(ConversionResult {
+        client_session,
         conversation_state,
         tool_name_map,
         known_tool_names,

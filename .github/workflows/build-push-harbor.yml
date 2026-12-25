@@ -1,0 +1,119 @@
+name: Build & push image (Harbor)
+
+# Every push to master builds master-<sha12> and master-latest for testing.
+# Pushing a release-* tag on a master commit builds and pushes that version
+# plus prod-latest for production.
+# Runs on the self-hosted Tokyo runner. Never add pull_request triggers here:
+# the repository is public and fork PRs must not execute on this machine.
+on:
+  push:
+    branches:
+      - master
+    tags:
+      - 'release-*'
+    # Not evaluated for tag pushes, so release builds always run.
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.gitignore'
+      - '.gitattributes'
+      - 'LICENSE'
+      - 'config.example.json'
+      - '.vscode/**'
+      - '.idea/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer master push supersedes the build in progress; release builds always finish.
+concurrency:
+  group: build-push-harbor-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+env:
+  HARBOR_HOST: registry.intsig.net
+  IMAGE_REPO: registry.intsig.net/noc_maas/kiro-rs
+  HARBOR_USERNAME: robot$noc_maas_robot
+
+jobs:
+  build-push:
+    name: Build & push (linux/amd64)
+    runs-on: [self-hosted, overseas]
+    # The Rust release build has no dependency-only layer, so a cold cache
+    # rebuilds every crate. Allow more time than new-api's Go build.
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      # Release tags must point at a commit on master and become the image tag
+      # as-is. Branch pushes and manual runs build <branch>-<sha12>.
+      - name: Resolve tag
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            if ! printf '%s' "$REF_NAME" | grep -Eq '^release-[A-Za-z0-9_.-]{1,100}$'; then
+              echo "::error::Tag '$REF_NAME' is not a valid image tag"
+              exit 1
+            fi
+            git fetch --no-tags origin master
+            if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+              echo "::error::Tag '$REF_NAME' does not point at a commit on master"
+              exit 1
+            fi
+            TAG="$REF_NAME"
+            LATEST_TAG="prod-latest"
+          else
+            BRANCH_TAG=$(printf '%s' "$REF_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_.-]+/-/g')
+            TAG="${BRANCH_TAG}-$(git rev-parse --short=12 HEAD)"
+            LATEST_TAG="${BRANCH_TAG}-latest"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "latest_tag=$LATEST_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Harbor
+        env:
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+        run: printf '%s' "$HARBOR_PASSWORD" | docker login "$HARBOR_HOST" --username "$HARBOR_USERNAME" --password-stdin
+
+      # Plain docker build (default driver) so the build and push use the
+      # host's /etc/hosts entry for Harbor and keep the local layer cache.
+      - name: Build
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          LATEST_TAG: ${{ steps.version.outputs.latest_tag }}
+        run: |
+          docker build --progress=plain \
+            --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.version="$TAG" \
+            --tag "$IMAGE_REPO:$TAG" \
+            --tag "$IMAGE_REPO:$LATEST_TAG" \
+            .
+
+      - name: Push
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          LATEST_TAG: ${{ steps.version.outputs.latest_tag }}
+        run: |
+          docker push "$IMAGE_REPO:$TAG"
+          docker push "$IMAGE_REPO:$LATEST_TAG"
+          DIGEST=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE_REPO:$TAG")
+          {
+            echo "### Image"
+            echo '```'
+            echo "$IMAGE_REPO:$TAG"
+            echo "$DIGEST"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Log out of Harbor
+        if: always()
+        run: docker logout "$HARBOR_HOST"

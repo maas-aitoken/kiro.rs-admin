@@ -12,6 +12,14 @@ RUN apk add --no-cache musl-dev perl make
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock* ./
+
+# 先用空的 main.rs 把依赖全部编译好。这一层只在 Cargo.toml 或 Cargo.lock 变化时才会重建，
+# 只改 src 的话可以直接命中缓存。
+# 最后要删掉 kiro-rs 自己的编译产物和 fingerprint，否则下面复制进来的真实 src 可能被 cargo 误判为已经是最新的。
+RUN mkdir src && echo 'fn main() {}' > src/main.rs \
+    && cargo build --release --no-default-features \
+    && rm -rf src target/release/kiro-rs target/release/deps/kiro_rs-* target/release/.fingerprint/kiro-rs-*
+
 COPY src ./src
 COPY --from=frontend-builder /app/admin-ui/dist /app/admin-ui/dist
 

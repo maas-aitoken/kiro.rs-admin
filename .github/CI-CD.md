@@ -72,6 +72,22 @@ git push https://github.com/maas-aitoken/kiro.rs-admin.git release-1.0.0
 
 主仓库 → Actions → Build & push image (Harbor) → Run workflow，选好分支后运行。
 
+## 构建耗时
+
+东京 runner 是 2 核 8 GB 的机器，耗时几乎全在 Rust 编译上。`Dockerfile` 把依赖的编译单独放在一层，所以构建分两种情况：
+
+| 情况 | 耗时 |
+|---|---|
+| 依赖层没有缓存：改了 `Cargo.toml` 或 `Cargo.lock`，或者缓存被清理了 | 约 21 分钟，其中编译 374 个依赖占了绝大部分 |
+| 依赖层有缓存：只改了 `src` 等代码 | 只编译 kiro-rs 本身再做链接，明显更短 |
+
+依赖层存在这台机器的 Docker 构建缓存里，会被以下两项清理掉：
+
+- 每天 04:17 的 `/usr/local/bin/runner-cleanup.sh` 会执行 `docker builder prune --filter until=168h`，删掉 7 天没用过的构建缓存。所以超过 7 天没有构建的话，下一次又要约 21 分钟。
+- `/etc/docker/daemon.json` 里的 `builder.gc.defaultKeepStorage = 20GB` 限制了构建缓存的总量，超出时会先删掉最久没用的部分。
+
+这两项都是机器上的配置，不在仓库里。
+
 ## 部署（目前需要手动操作）
 
 `docker-compose.yml` 通过环境变量 `KIRO_RS_IMAGE` 指定镜像。在每台机器的部署目录下执行：
@@ -138,5 +154,6 @@ gh workflow enable CI -R maas-aitoken/kiro.rs-admin
 | `does not point at a commit on master` | tag 打在了不属于 master 的提交上。删掉这个 tag，在 master 的提交上重新打 |
 | `is not a valid image tag` | tag 名里有不允许的字符，只能使用字母、数字和 `_.-` |
 | Harbor 登录失败 | 检查仓库 secret `HARBOR_PASSWORD` 是否正确，以及机器人账号在 `noc_maas` 项目下是否有 push 权限 |
-| 构建超时（60 分钟） | Docker 构建缓存冷启动时，需要重新编译所有 Rust 依赖。重新运行一次，通常就能命中缓存 |
+| 构建要 20 多分钟 | 依赖层没有缓存，见上面的"构建耗时"，属于正常情况 |
+| 构建超时（60 分钟） | 没有缓存的构建一般约 21 分钟，超时说明机器比平时慢，比如 new-api 同时在构建、两边抢 CPU。到机器上用 `top` 看一下负载，等空闲后重新运行 |
 | 合并后没有触发构建 | 这次提交只改了忽略列表里的文件，这是预期行为。需要构建的话可以手动触发 |

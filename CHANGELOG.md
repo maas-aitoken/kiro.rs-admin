@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### 🔧 变更 — CI/CD 工作流（镜像仓库统一到 Docker Hub，新增 PR 校验）
+
+- 日常构建镜像由 GHCR 改为 Docker Hub：`docker-build.yaml` 不再推 `ghcr.io/<owner>/kiro-rs`，改推 `<DOCKERHUB_NAMESPACE 或 owner>/kiro-rs`，与 release 镜像同仓库。**使用 GHCR beta 镜像的部署需要把镜像引用改为 Docker Hub**。
+- beta 标签加入日期：master 推送产出 `beta-YYYYMMDD-<短SHA>`（原为 `beta-<短SHA>`），浮动标签 `beta` 不变；日期与版本号在 `prepare` job 统一解析一次，避免跨零点时多个 job 算出不同版本。
+- 新增 `ci.yml`：PR 与 master 推送都跑 `cargo fmt --check`、`cargo clippy -D warnings`、`cargo test`，以及 admin-ui 的 `bun run build`（含 `tsc -b` 类型检查）。
+- 多架构 manifest 由弃用的 `docker manifest create/push` 改为 `docker buildx imagetools create`。
+- 供应链加固：所有 GitHub Action 固定到 commit SHA；每个 job 显式声明最小 `permissions` 与 `timeout-minutes`；新增 `.github/dependabot.yml`（cargo / admin-ui bun / github-actions 每周检查）。
+
 ### 🔧 修复 — 模型过载放大请求、429 误标风控、`no_claude` 无法恢复
 
 - `MODEL_TEMPORARILY_UNAVAILABLE`（HTTP 5xx）现在在端点降级前直接返回 503 + `Retry-After`，不再用同一凭据依次请求备用端点，避免模型全局过载时放大请求量和客户端等待。

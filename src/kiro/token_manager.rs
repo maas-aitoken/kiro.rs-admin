@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration as StdDuration, Instant};
 
 use crate::http_client::{ProxyConfig, build_client};
+use crate::kiro::conversation_control::{ConversationControl, RequestIdentity};
 use crate::kiro::endpoint::AccountThrottleKind;
+use crate::kiro::error::ErrorClass;
 use crate::kiro::error::UpstreamRateLimitError;
 use crate::kiro::kiro_version::USAGE_API_KIRO_VERSION;
 use crate::kiro::machine_id;
@@ -1541,6 +1543,8 @@ pub struct MultiTokenManager {
     stats_dirty: AtomicBool,
     /// 会话 → 凭据 粘性绑定表
     session_affinity: SessionAffinity,
+    /// conversationId 观测与限制（按凭据，默认关闭）
+    conversation_control: ConversationControl,
     /// 逐凭据模型列表缓存（模型感知路由）
     model_cache: Mutex<ModelCache>,
     /// 模型列表事件发送端（每次成功拉取都会发送一条）
@@ -2057,6 +2061,7 @@ impl MultiTokenManager {
             config.session_affinity_enabled,
             config.session_affinity_ttl_secs,
         );
+        let conversation_control = ConversationControl::new(config.conversation_control);
         let (model_list_events_tx, model_list_events_rx) =
             tokio::sync::mpsc::channel(MODEL_LIST_EVENT_CAPACITY);
         let manager = Self {
@@ -2123,6 +2128,7 @@ impl MultiTokenManager {
             last_stats_save_at: Mutex::new(None),
             stats_dirty: AtomicBool::new(false),
             session_affinity,
+            conversation_control,
             model_cache: Mutex::new(ModelCache::default()),
             model_list_events_tx,
             model_list_events_rx: Mutex::new(Some(model_list_events_rx)),
@@ -2878,6 +2884,55 @@ impl MultiTokenManager {
         &self.session_affinity
     }
 
+    pub fn conversation_control(&self) -> &ConversationControl {
+        &self.conversation_control
+    }
+
+    /// conversationId 观测的配置与按凭据 / 分组 / 本实例汇总的统计（Admin API）。
+    pub fn conversation_control_report(&self) -> super::conversation_control::Report {
+        let credentials: Vec<(u64, Vec<String>)> = self
+            .entries
+            .lock()
+            .iter()
+            .map(|e| (e.id, e.credentials.groups.clone()))
+            .collect();
+        self.conversation_control.report(&credentials)
+    }
+
+    /// 局部更新 conversationId 观测配置并持久化到 config.json。
+    ///
+    /// 先写盘再生效：写盘失败时内存中的配置和统计保持不变。
+    pub fn set_conversation_control_config(
+        &self,
+        patch: super::conversation_control::Patch,
+    ) -> anyhow::Result<super::conversation_control::Config> {
+        use anyhow::Context;
+
+        let mut next = self.conversation_control.config();
+        next.apply(patch);
+        if let Some(config_path) = self.config.config_path() {
+            let mut config = Config::load(config_path)
+                .with_context(|| format!("重新加载配置失败: {}", config_path.display()))?;
+            config.conversation_control = next;
+            config.save().with_context(|| {
+                format!(
+                    "持久化 conversationId 观测配置失败: {}",
+                    config_path.display()
+                )
+            })?;
+        } else {
+            tracing::warn!("配置文件路径未知，conversationId 观测配置仅在当前进程生效");
+        }
+        self.conversation_control.set_config(next);
+        tracing::info!(
+            enabled = next.enabled,
+            mode = ?next.mode,
+            limits = ?next.limits,
+            "conversationId 观测配置已更新"
+        );
+        Ok(next)
+    }
+
     /// 粘性候选：会话有绑定且绑定凭据当前可用时返回该凭据，同时给出判定结果。
     fn sticky_candidate(
         &self,
@@ -2972,8 +3027,16 @@ impl MultiTokenManager {
         excluded_ids: &HashSet<u64>,
         session: Option<&str>,
     ) -> anyhow::Result<(CallContext, RouteDecision)> {
-        self.acquire_with_budget(model, group, excluded_ids, session, None)
-            .await.map(|(ctx, route, _)| (ctx, route))
+        self.acquire_with_budget(
+            model,
+            group,
+            excluded_ids,
+            session,
+            None,
+            RequestIdentity::default(),
+        )
+        .await
+        .map(|(ctx, route, _)| (ctx, route))
     }
 
     pub(crate) async fn acquire_with_budget(
@@ -2983,6 +3046,7 @@ impl MultiTokenManager {
         excluded_ids: &HashSet<u64>,
         session: Option<&str>,
         estimate: Option<&(dyn Fn() -> u64 + Sync)>,
+        ident: RequestIdentity,
     ) -> anyhow::Result<(CallContext, RouteDecision, Option<super::budget::Permit>)> {
         let mut skipped = std::borrow::Cow::Borrowed(excluded_ids);
         let mut blocked: Option<(&'static str, u64)> = None;
@@ -3089,6 +3153,25 @@ impl MultiTokenManager {
                 }
             };
 
+            // conversationId 观测与限制。总开关关闭时只读一次原子布尔，不加锁、不分配。
+            // gate 只拒绝本凭据没见过的新 ID：请求还没发往上游，跳过本凭据改选其它凭据，
+            // 全部超限时与预算一样返回本地 429。
+            let conversation = match session.filter(|_| self.conversation_control.is_enabled()) {
+                Some(conversation_id) => {
+                    match self.conversation_control.admit(id, conversation_id, ident) {
+                        Ok(ticket) => ticket,
+                        Err(reason) => {
+                            if blocked.is_none_or(|(_, wait)| reason.1 < wait) {
+                                blocked = Some(reason);
+                            }
+                            skipped.to_mut().insert(id);
+                            continue;
+                        }
+                    }
+                }
+                None => None,
+            };
+
             // Reserve before token refresh or dispatch. Do not hold entries while estimating.
             let claude_session = session.filter(|id| {
                 !id.is_empty() && model.is_some_and(|m| is_claude_model(&m.to_ascii_lowercase()))
@@ -3118,6 +3201,11 @@ impl MultiTokenManager {
                 {
                     Ok(permit) => Some(permit),
                     Err(reason) => {
+                        if let Some(ticket) = conversation {
+                            ticket.rollback();
+                        }
+                        self.conversation_control
+                            .record_error(id, ErrorClass::of_local_reason(reason.0));
                         if blocked.is_none_or(|(_, wait)| reason.1 < wait) {
                             blocked = Some(reason);
                         }
@@ -3135,9 +3223,14 @@ impl MultiTokenManager {
                     // 仅在最终把凭据交给调用方时 +1（least_conn 在途计数）。
                     // 上面 token 重载的 continue 不会到达这里，故不会误增。
                     self.inc_in_flight(ctx.id);
+                    let permit = super::budget::Permit::with_conversation(permit, conversation);
                     return Ok((ctx, route, permit));
                 }
                 Err(e) => {
+                    // 请求没有发出去：撤销这次 conversationId 准入
+                    if let Some(ticket) = conversation {
+                        ticket.rollback();
+                    }
                     let Some(has_available) = self.handle_token_refresh_error(id, e)? else {
                         // 从源文件加载到了轮换后的 Token，不计失败次数，直接重试。
                         continue;
@@ -9627,6 +9720,46 @@ mod tests {
 
         // Sonnet 不受影响：#2 确认支持
         assert_eq!(routed(&manager, Some("claude-sonnet-4.5"), None).await.0, 2);
+    }
+
+    #[test]
+    fn conversation_control_config_is_persisted_and_omitted_while_default() {
+        let path = std::env::temp_dir().join(format!(
+            "kiro-conversation-control-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, r#"{"port": 9999}"#).unwrap();
+        let config = Config::load(&path).unwrap();
+        let manager =
+            MultiTokenManager::new(config, vec![api_key_credential(1)], None, None, false).unwrap();
+        assert!(!manager.conversation_control().is_enabled());
+        let patch =
+            serde_json::from_str(r#"{"enabled":true,"mode":"gate","limits":{"new1h":3}}"#).unwrap();
+        let next = manager.set_conversation_control_config(patch).unwrap();
+        assert!(manager.conversation_control().is_enabled());
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["port"], 9999);
+        assert_eq!(
+            saved["conversationControl"],
+            serde_json::json!({
+                "enabled": true, "mode": "gate", "scope": "credential",
+                "limits": {"new10m": 0, "new30m": 0, "new1h": 3, "new6h": 0, "new24h": 0}
+            })
+        );
+        assert_eq!(Config::load(&path).unwrap().conversation_control, next);
+        let report = manager.conversation_control_report();
+        assert_eq!((report.config, report.credentials.len()), (next, 1));
+        // 回到默认值后不再写入 config.json
+        let reset =
+            serde_json::from_str(r#"{"enabled":false,"mode":"observe","limits":{"new1h":0}}"#)
+                .unwrap();
+        manager.set_conversation_control_config(reset).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved.get("conversationControl").is_none());
+        assert!(manager.conversation_control_report().credentials.is_empty());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

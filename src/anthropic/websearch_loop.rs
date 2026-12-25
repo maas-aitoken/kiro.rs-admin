@@ -306,7 +306,11 @@ async fn run_round(
     };
 
     let estimate = || fallback_input_tokens.max(0) as u64 + payload.max_tokens.max(0) as u64;
-    let call_result = match provider.call_api_with_retry(&request_body, true, None, group, &estimate).await {
+    let ident = super::handlers::conversation_identity(conversion.client_session, hook.key_id);
+    let call_result = match provider
+        .call_api_with_retry_as(&request_body, true, None, group, &estimate, ident)
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             let input = if super::handlers::is_budget_rejection(&e) { 0 } else { fallback_input_tokens };

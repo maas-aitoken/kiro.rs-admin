@@ -742,6 +742,12 @@ pub struct SetAccountThrottleConfigRequest {
 /// 会话粘性路由配置与统计
 pub type SessionAffinityConfigResponse = crate::kiro::session_affinity::SessionAffinityStats;
 
+/// conversationId 观测配置与统计
+pub type ConversationControlResponse = crate::kiro::conversation_control::Report;
+
+/// 局部更新 conversationId 观测配置（未传字段保持原值）
+pub type SetConversationControlRequest = crate::kiro::conversation_control::Patch;
+
 /// 更新会话粘性路由配置
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

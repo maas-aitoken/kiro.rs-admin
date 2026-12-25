@@ -28,6 +28,7 @@ use super::error::AdminServiceError;
 use super::proxy_pool::{GetUrlResult, ProxyPoolManager};
 use super::types::{
     AccountThrottleConfigResponse, SessionAffinityConfigResponse, SetSessionAffinityConfigRequest,
+    ConversationControlResponse, SetConversationControlRequest,
     CacheMeteringConfigResponse, SetCacheMeteringConfigRequest,
     CustomHeadersConfigResponse, SetCustomHeadersRequest,
     ModelApiRetryConfigResponse, SelfHealConfigResponse, SetModelApiRetryConfigRequest,
@@ -2719,6 +2720,22 @@ impl AdminService {
             .set_session_affinity_config(req.enabled, req.ttl_secs)
             .map_err(|e| AdminServiceError::InvalidCredential(e.to_string()))?;
         Ok(self.get_session_affinity_config())
+    }
+
+    /// 获取 conversationId 观测配置与统计
+    pub fn get_conversation_control(&self) -> ConversationControlResponse {
+        self.token_manager.conversation_control_report()
+    }
+
+    /// 局部更新 conversationId 观测配置并写回 config.json
+    pub fn set_conversation_control(
+        &self,
+        req: SetConversationControlRequest,
+    ) -> Result<ConversationControlResponse, AdminServiceError> {
+        self.token_manager
+            .set_conversation_control_config(req)
+            .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+        Ok(self.get_conversation_control())
     }
 
     /// 获取自愈与封禁识别配置

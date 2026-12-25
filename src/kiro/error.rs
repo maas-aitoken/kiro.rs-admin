@@ -79,6 +79,46 @@ pub struct UpstreamInvalidRequestError {
     pub message: String,
 }
 
+/// 本地拒绝与上游失败的分类，conversationId 观测按它分开计数。
+///
+/// 对客户端的状态码不变：前四类都是 429 `rate_limit_error`，model_restricted 是 403。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorClass {
+    /// 网关单账号 RPM 打满，请求没有发往上游
+    LocalRpm,
+    /// 网关并发上限：`maxConcurrency` 或 Claude 会话并发（`session_concurrent`）
+    Concurrency,
+    /// 其它本地上限：TPM、Claude 会话总量 / 活跃 / 新增、conversationId 新增窗口
+    LocalLimit,
+    /// 上游返回的 429
+    Upstream429,
+    /// 上游判定账号无权使用请求的模型
+    ModelRestricted,
+}
+
+impl ErrorClass {
+    /// 单账号预算拒绝原因（[`UpstreamRateLimitError::budget_reason`]）的类别。
+    pub fn of_local_reason(reason: &str) -> Self {
+        match reason {
+            "concurrency" | "session_concurrent" => Self::Concurrency,
+            _ => Self::LocalLimit,
+        }
+    }
+
+    pub fn of(error: &anyhow::Error) -> Option<Self> {
+        if let Some(rate_limit) = error.downcast_ref::<UpstreamRateLimitError>() {
+            return Some(match (rate_limit.is_local(), rate_limit.budget_reason()) {
+                (false, _) => Self::Upstream429,
+                (true, None) => Self::LocalRpm,
+                (true, Some(reason)) => Self::of_local_reason(reason),
+            });
+        }
+        error
+            .downcast_ref::<UpstreamModelAccessRestrictedError>()
+            .map(|_| Self::ModelRestricted)
+    }
+}
+
 /// 发送失败是否属于「已连上但等不到响应」的超时。
 ///
 /// 连接阶段的超时多半是代理或链路问题，换代理候选或重试仍有意义，不算在内。
@@ -164,6 +204,41 @@ mod tests {
         assert!(!upstream.is_local());
         assert_eq!(upstream.to_string(), "upstream rate limited");
         assert_eq!(UpstreamRateLimitError::local_rpm_limit(0).retry_after(), Some("1"));
+    }
+
+    #[test]
+    fn error_classes_separate_local_upstream_concurrency_rpm_and_model_restricted() {
+        let class = |e: anyhow::Error| ErrorClass::of(&e);
+        assert_eq!(
+            class(UpstreamRateLimitError::local_rpm_limit(3).into()),
+            Some(ErrorClass::LocalRpm)
+        );
+        assert_eq!(
+            class(UpstreamRateLimitError::new(None).into()),
+            Some(ErrorClass::Upstream429)
+        );
+        for reason in ["concurrency", "session_concurrent"] {
+            assert_eq!(
+                class(UpstreamRateLimitError::budget_limit(reason, 1).into()),
+                Some(ErrorClass::Concurrency)
+            );
+        }
+        for reason in ["TPM", "session_new", "conversation_new_10m"] {
+            assert_eq!(
+                class(UpstreamRateLimitError::budget_limit(reason, 1).into()),
+                Some(ErrorClass::LocalLimit)
+            );
+        }
+        assert_eq!(
+            class(
+                UpstreamModelAccessRestrictedError {
+                    explanation: "restricted".into()
+                }
+                .into()
+            ),
+            Some(ErrorClass::ModelRestricted)
+        );
+        assert_eq!(class(anyhow::anyhow!("other")), None);
     }
 
     #[test]

@@ -9,6 +9,7 @@ use crate::admin::trace_db::{
     outcome, usage_source,
 };
 use crate::admin::usage_stats::{SharedAggregator, SharedRecorder, UsageRecord};
+use crate::kiro::conversation_control::{RequestIdentity, Source};
 use crate::kiro::model::events::Event;
 use crate::kiro::model::requests::kiro::KiroRequest;
 use crate::kiro::parser::decoder::EventStreamDecoder;
@@ -286,6 +287,11 @@ impl RequestTracer {
         }
     }
 
+    /// 入口身份（会话来源 + 客户端 Key），只用于 conversationId 观测的统计与诊断。
+    pub(crate) fn conversation_identity(&self) -> RequestIdentity {
+        conversation_identity(self.session_source == "client", self.key_id)
+    }
+
     /// 记录一个处理阶段的耗时（毫秒）。按调用顺序累积到 stages。
     /// store 为 None（未启用 trace）时也累积，开销极小；finalize 时若无 store 才丢弃。
     pub fn mark_stage(&self, name: &str, elapsed: std::time::Duration) {
@@ -489,6 +495,18 @@ async fn resolve_media_sources_or_reject(
         .into_response())
 }
 
+/// conversationId 观测用的入口身份：会话是否由客户端提供，以及客户端 Key id。
+pub(super) fn conversation_identity(client_session: bool, key_id: u64) -> RequestIdentity {
+    RequestIdentity {
+        source: if client_session {
+            Source::Client
+        } else {
+            Source::Derived
+        },
+        user: Some(key_id),
+    }
+}
+
 pub(super) fn is_budget_rejection(err: &Error) -> bool {
     err.downcast_ref::<crate::kiro::error::UpstreamRateLimitError>()
         .and_then(|e| e.budget_reason())
@@ -507,6 +525,11 @@ pub(super) fn map_provider_error(err: Error) -> Response {
                 Some("session_active") => "Local Claude active session limit reached.",
                 Some("session_new") => "Local Claude new session limit reached.",
                 Some("session_concurrent") => "Local Claude concurrent session limit reached.",
+                Some("conversation_new_10m") => "Local new conversation limit reached (10m).",
+                Some("conversation_new_30m") => "Local new conversation limit reached (30m).",
+                Some("conversation_new_1h") => "Local new conversation limit reached (1h).",
+                Some("conversation_new_6h") => "Local new conversation limit reached (6h).",
+                Some("conversation_new_24h") => "Local new conversation limit reached (24h).",
                 _ => "Gateway per-account rate limit reached. Retry later.",
             }
         } else {
@@ -1394,7 +1417,14 @@ async fn handle_stream_request(
 ) -> Response {
     // 调用 Kiro API（支持多凭据故障转移）
     let call_result = match provider
-        .call_api_with_retry(request_body, true, Some(tracer.as_ref()), group.as_deref(), reserve)
+        .call_api_with_retry_as(
+            request_body,
+            true,
+            Some(tracer.as_ref()),
+            group.as_deref(),
+            reserve,
+            tracer.conversation_identity(),
+        )
         .await
     {
         Ok(resp) => resp,
@@ -1734,7 +1764,14 @@ async fn handle_non_stream_request(
 ) -> Response {
     // 调用 Kiro API（支持多凭据故障转移）
     let call_result = match provider
-        .call_api_with_retry(request_body, false, Some(tracer.as_ref()), group.as_deref(), reserve)
+        .call_api_with_retry_as(
+            request_body,
+            false,
+            Some(tracer.as_ref()),
+            group.as_deref(),
+            reserve,
+            tracer.conversation_identity(),
+        )
         .await
     {
         Ok(resp) => resp,

@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### ✨ 新功能 — conversationId 观测与限制（默认关闭，升级后行为不变）
+
+- 新增 `conversationControl` 配置：`enabled`（默认 `false`）、`mode`（`observe` 默认 / `gate`）、`scope`（只支持 `credential`）、`limits.new10m` / `new30m` / `new1h` / `new6h` / `new24h`（0 表示不限）。关闭时每个挂点只读一次开关就返回，请求走原有路径，会话 ID 不变；值为默认时不写入 `config.json`。
+- 按凭据统计 10 分钟 / 30 分钟 / 1 小时 / 6 小时 / 24 小时窗口内的新增 ID（observed / accepted / rejected / would-reject，按 client / derived 来源拆分）、活跃 ID、在途请求与在途会话、最近 60 秒请求数、gate 原因、跨凭据重放次数；按客户端 Key 拆分新增 ID 只用于诊断。本实例和分组只做汇总观测。
+- `gate`：只拒绝本凭据没见过且超出窗口上限的新 ID，已有 ID 一律放行；被拒绝时在发往上游之前改选其它凭据，全部超限才返回本地 429。model_restricted 后不再换凭据重放，直接返回 403，只熔断该 (凭据, 模型)。
+- 本地 RPM、并发、其它本地上限、上游 429、model_restricted 分开计数（按凭据的每次尝试，和最终返回给客户端的错误）。
+- Admin API 新增 `GET` / `PUT /api/admin/config/conversation-control`。
+
 ### 🔧 变更 — CI/CD 工作流（镜像改由自托管 runner 推送 Harbor）
 
 - 镜像构建改为 `build-push-harbor.yml`，跑在自托管的东京 runner（标签 `self-hosted, overseas`）上，推送到 `registry.intsig.net/noc_maas/kiro-rs`：

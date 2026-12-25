@@ -961,6 +961,37 @@ credential.proxyUrl -> config.proxyUrl -> direct
 - 配置沿用凭据文件的保存机制。会话统计仅在本实例内存中，重启后清空，各实例之间不共享。每个凭据保留最近 65536 个不同 ID 的摘要，超出时淘汰最久未使用的条目并累计 `evictions`。淘汰可能使会话数偏低或让旧会话被视作新增。
 - 常规 Messages 请求日志在选号前保留会话 ID 和入口组 `requestGroup`，`sessionSource` 区分客户端提供的标识（`client`）和内容派生（`derived`）。本地限流记录为 `local_rate_limited`，在没有上游尝试时最终凭据为 0。旧记录无法补全缺失的字段。
 
+## conversationId 观测与限制
+
+按凭据统计每个 `conversationId` 的新增、活跃和在途情况，可选地限制每个凭据接受的新会话数。默认关闭，关闭时请求走原有路径，不改变会话 ID，也不保留任何状态。配置写在 `config.json` 的 `conversationControl`，值为默认时不写入文件；运行时通过 `GET` / `PUT /api/admin/config/conversation-control` 查看和局部更新（写回 `config.json`）。
+
+```json
+{
+  "conversationControl": {
+    "enabled": false,
+    "mode": "observe",
+    "scope": "credential",
+    "limits": { "new10m": 0, "new30m": 0, "new1h": 0, "new6h": 0, "new24h": 0 }
+  }
+}
+```
+
+| 字段 | 行为 |
+| --- | --- |
+| `enabled` | 总开关，默认 `false`。关闭时每个挂点只读一次开关就返回；从开启切到关闭会清空统计 |
+| `mode` | `observe`（默认）只统计，不改变任何请求的结果；`gate` 执行新增上限，并在 model_restricted 后停止换凭据 |
+| `scope` | 只支持 `credential`：窗口、在途、RPM、并发和 model_restricted 熔断都按单个凭据维护 |
+| `limits.new10m` … `limits.new24h` | 单个凭据在 10 分钟 / 30 分钟 / 1 小时 / 6 小时 / 24 小时内可接受的新 ID 数，0 表示不限 |
+
+- 已有 ID：本凭据最近 24 小时内出现过的 ID 一律放行，不受新增上限影响。新 ID 只有在已接受的新 ID 数达到某个窗口的上限时才被拒绝；第 N 新的已接受 ID 移出窗口后才有空位。被拒绝的请求不留下会话记录，不改写、不复用、不合并 conversationId。
+- gate 拒绝时请求还没有发往上游：跳过该凭据改选其它合格凭据，所有凭据都超限才返回本地 HTTP 429（`rate_limit_error`，`Retry-After` 取各凭据中最短的等待时间，trace 记为 `local_rate_limited`，原因 `conversation_new_10m` 等）。准入之后本凭据的 TPM、并发或 Claude 会话预算拒绝、或 token 刷新失败时，撤销这次准入。
+- model_restricted（上游 200 但首帧「Your access to this model is restricted」）：关闭和 `observe` 时照旧换凭据重试；`gate` 时标记该 (凭据, 模型) 不可用后直接返回 403 `permission_error`，本请求不再换凭据、不重放。只熔断这个凭据的这个模型，之后的请求照常选其它凭据，渠道不受影响。
+- 错误分类分开计数：`localRpm`（本地单账号 RPM）、`concurrency`（`maxConcurrency` 与 Claude 会话并发）、`localLimit`（TPM、Claude 会话上限、conversationId 新增上限）、`upstream429`、`modelRestricted`。按凭据统计每次尝试，`finalErrors` 统计最终返回给客户端的错误。返回给客户端的状态码不变。
+- 共享凭据时所有客户端 Key 共同计入凭据的窗口；`users` 按客户端 Key 拆分最近 24 小时的新 ID，只用于诊断，不参与限制。`channel`（本实例）和 `groups`（按凭据分组）是各凭据之和，只做观测；一个会话经过多个凭据时每个凭据各计一次。
+- 统计所有带 conversationId 的请求（不限 Claude 模型），与「Claude 会话统计与限制」互不影响。conversationId 的来源见会话粘性一节；`clientNew` / `derivedNew` 区分客户端提供和内容派生的 ID。没有客户端会话 ID 时，不同用户的 system 与第一条消息相同会派生出同一个 ID。
+- 每个凭据的统计：各窗口的 `observedNew` / `acceptedNew` / `rejectedNew` / `wouldRejectNew` / `clientNew` / `derivedNew` / `active`，`known24h`，在途请求与在途会话（并发）及峰值，最近 60 秒准入的请求数 `rpm`，`gateReasons` 与 `lastGateReason`，`replaysIn`（已发往其它凭据上游的请求改由本凭据重发的次数），`modelRestrictedStops` / `modelRestrictedWouldStop`，`evictions`。`observe` 模式下超限的新 ID 计入 `wouldRejectNew` 并仍算作已接受。
+- 状态只在本实例内存中，重启后清空，各实例之间不共享。每个凭据最多保留 65536 个 ID，超出时淘汰最久未使用的并累计 `evictions`。
+
 ## 负载均衡与故障转移
 
 `loadBalancingMode` 支持：

@@ -18,13 +18,15 @@ use crate::admin::trace_db::{
 };
 use crate::anthropic::converter::normalize_model_id;
 use crate::http_client::{ProxyConfig, build_client_with_timeouts};
+use crate::kiro::conversation_control::RequestIdentity;
 use crate::kiro::endpoint::{
     KiroEndpoint, RequestContext, image_count_exceeded_message, is_model_capacity_limited,
     is_model_temporarily_unavailable,
 };
 use crate::kiro::error::{
-    UpstreamInvalidRequestError, UpstreamModelAccessRestrictedError, UpstreamModelUnavailableError,
-    UpstreamRateLimitError, UpstreamTimeoutError, is_response_timeout,
+    ErrorClass, UpstreamInvalidRequestError, UpstreamModelAccessRestrictedError,
+    UpstreamModelUnavailableError, UpstreamRateLimitError, UpstreamTimeoutError,
+    is_response_timeout,
 };
 use crate::kiro::machine_id;
 use crate::kiro::model::credentials::KiroCredentials;
@@ -1282,6 +1284,9 @@ impl KiroProvider {
     /// - 每个凭据最多重试 MAX_RETRIES_PER_CREDENTIAL 次
     /// - 总重试次数 = min(凭据数量 × 每凭据重试次数, MAX_TOTAL_RETRIES)
     /// - 硬上限 9 次，避免无限重试
+    ///
+    /// 生产入口改用 [`Self::call_api_with_retry_as`] 带上入口身份；这里保留给测试，身份为未知。
+    #[cfg(test)]
     pub(crate) async fn call_api_with_retry(
         &self,
         request_body: &str,
@@ -1289,6 +1294,48 @@ impl KiroProvider {
         sink: Option<&dyn TraceSink>,
         group: Option<&str>,
         estimate: &(dyn Fn() -> u64 + Sync),
+    ) -> anyhow::Result<KiroCallResult> {
+        self.call_api_with_retry_as(
+            request_body,
+            is_stream,
+            sink,
+            group,
+            estimate,
+            RequestIdentity::default(),
+        )
+        .await
+    }
+
+    /// 同 [`Self::call_api_with_retry`]，另带入口身份（会话来源、客户端 Key），
+    /// 只用于 conversationId 观测的统计与诊断。
+    pub(crate) async fn call_api_with_retry_as(
+        &self,
+        request_body: &str,
+        is_stream: bool,
+        sink: Option<&dyn TraceSink>,
+        group: Option<&str>,
+        estimate: &(dyn Fn() -> u64 + Sync),
+        ident: RequestIdentity,
+    ) -> anyhow::Result<KiroCallResult> {
+        let result = self
+            .call_api_with_retry_inner(request_body, is_stream, sink, group, estimate, ident)
+            .await;
+        if let Err(error) = &result {
+            self.token_manager
+                .conversation_control()
+                .record_final_error(error);
+        }
+        result
+    }
+
+    async fn call_api_with_retry_inner(
+        &self,
+        request_body: &str,
+        is_stream: bool,
+        sink: Option<&dyn TraceSink>,
+        group: Option<&str>,
+        estimate: &(dyn Fn() -> u64 + Sync),
+        ident: RequestIdentity,
     ) -> anyhow::Result<KiroCallResult> {
         // 重试预算按当前请求所属分组的「可用」账号数计算（排除 disabled/throttled），
         // 避免删除/禁用凭据后仍按历史峰值获得过多无效重试（首字延迟阶梯增长的一环）。
@@ -1306,6 +1353,9 @@ impl KiroProvider {
         // 其余情况始终等于调用方传入的原始 body。
         let mut effective_body: Cow<'_, str> = Cow::Borrowed(request_body);
         let mut stripped_reasoning = false;
+        // 最近一次把本请求发往上游的凭据（conversationId 观测的跨凭据重放计数用）
+        let mut last_sent: Option<u64> = None;
+        let conversation_control = self.token_manager.conversation_control();
 
         // 尝试从请求体中提取模型信息与会话标识（会话粘性路由）
         let model = Self::extract_model_from_request(request_body);
@@ -1323,6 +1373,7 @@ impl KiroProvider {
                     &request_throttled_ids,
                     session.as_deref(),
                     Some(estimate),
+                    ident,
                 )
                 .await
             {
@@ -1427,6 +1478,12 @@ impl KiroProvider {
             };
             let endpoint_name = endpoint.name();
 
+            // 同一请求（同一 conversationId）已经发往过另一个凭据的上游：记一次跨凭据重放
+            if session.is_some() && last_sent.is_some_and(|prev| prev != ctx.id) {
+                conversation_control.record_replay(ctx.id);
+            }
+            last_sent = Some(ctx.id);
+
             let stage_execute_start = Instant::now();
             let attempt_result = match self
                 .execute_api_request_with_proxy_failover(
@@ -1478,6 +1535,9 @@ impl KiroProvider {
             let retry_after = Self::retry_after_delay(response.headers(), &retry_policy);
             let rate_limit_error = (status.as_u16() == 429)
                 .then(|| UpstreamRateLimitError::from_headers(response.headers()));
+            if rate_limit_error.is_some() {
+                conversation_control.record_error(ctx.id, ErrorClass::Upstream429);
+            }
             let model_unavailable_error = status
                 .is_server_error()
                 .then(|| UpstreamModelUnavailableError::from_headers(response.headers()));
@@ -1509,7 +1569,13 @@ impl KiroProvider {
                         self.token_manager
                             .mark_model_restricted(ctx.id, model.as_deref());
                         request_throttled_ids.insert(ctx.id);
-                        last_error = Some(UpstreamModelAccessRestrictedError { explanation }.into());
+                        let error = UpstreamModelAccessRestrictedError { explanation };
+                        // conversationId gate：受限只熔断这个 (凭据, 模型)，本请求不再换凭据重放，
+                        // 直接交给客户端；之后的请求照常选其它凭据。关闭或 observe 时按原逻辑换号。
+                        if conversation_control.on_model_restricted(ctx.id) {
+                            return Err(error.into());
+                        }
+                        last_error = Some(error.into());
                         continue;
                     }
                 }
@@ -4116,5 +4182,401 @@ mod rate_limit_classification_tests {
             expect_cooling,
             "keepThrottleStateOnSuccess={enabled}"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // conversationId 观测与限制
+    // ---------------------------------------------------------------------
+
+    type Bodies = Arc<Mutex<Vec<(u64, String)>>>;
+
+    /// 同 [`TaggingEndpoint`]，另外按顺序记录发往上游的 (凭据 ID, 请求体)。
+    struct CapturingEndpoint {
+        url: String,
+        bodies: Bodies,
+    }
+
+    impl KiroEndpoint for CapturingEndpoint {
+        fn name(&self) -> &'static str {
+            "local"
+        }
+        fn api_url(&self, _ctx: &RequestContext<'_>) -> String {
+            self.url.clone()
+        }
+        fn mcp_url(&self, _ctx: &RequestContext<'_>) -> String {
+            self.url.clone()
+        }
+        fn decorate_api(
+            &self,
+            req: reqwest::RequestBuilder,
+            ctx: &RequestContext<'_>,
+        ) -> reqwest::RequestBuilder {
+            req.header("x-cred", ctx.credentials.id.unwrap_or(0).to_string())
+        }
+        fn decorate_mcp(
+            &self,
+            req: reqwest::RequestBuilder,
+            ctx: &RequestContext<'_>,
+        ) -> reqwest::RequestBuilder {
+            req.header("x-cred", ctx.credentials.id.unwrap_or(0).to_string())
+        }
+        fn transform_api_body(&self, body: &str, ctx: &RequestContext<'_>) -> String {
+            self.bodies
+                .lock()
+                .push((ctx.credentials.id.unwrap_or(0), body.to_string()));
+            body.to_string()
+        }
+    }
+
+    fn capturing_provider(
+        addr: std::net::SocketAddr,
+        config: serde_json::Value,
+        ids: &[u64],
+    ) -> (KiroProvider, Bodies) {
+        let mut provider = provider(addr, config, ids);
+        let bodies = Bodies::default();
+        provider.endpoints.insert(
+            "local".to_string(),
+            Arc::new(CapturingEndpoint {
+                url: format!("http://{addr}/"),
+                bodies: bodies.clone(),
+            }),
+        );
+        (provider, bodies)
+    }
+
+    fn conversation_body(id: &str) -> String {
+        serde_json::json!({"conversationState":{
+            "conversationId": id,
+            "currentMessage":{"userInputMessage":{"modelId":"claude-sonnet-4.6"}}
+        }})
+        .to_string()
+    }
+
+    /// 上游实际收到的 (凭据, conversationId)。
+    fn sent_conversations(bodies: &Bodies) -> Vec<(u64, String)> {
+        bodies
+            .lock()
+            .iter()
+            .map(|(cred, body)| {
+                let id = KiroProvider::extract_session_from_request(body).unwrap_or_default();
+                (*cred, id)
+            })
+            .collect()
+    }
+
+    fn sent(pairs: &[(u64, &str)]) -> Vec<(u64, String)> {
+        pairs.iter().map(|(c, id)| (*c, id.to_string())).collect()
+    }
+
+    fn gate(limits: serde_json::Value) -> serde_json::Value {
+        priority_config(serde_json::json!({
+            "conversationControl": {"enabled": true, "mode": "gate", "limits": limits}
+        }))
+    }
+
+    fn conversation_report(provider: &KiroProvider) -> crate::kiro::conversation_control::Report {
+        provider.token_manager.conversation_control_report()
+    }
+
+    /// 总开关关闭时（即使配置了 gate 和上限）与没有该配置时逐跳一致：model_restricted 和账号级 429
+    /// 照旧换凭据，上游收到的会话 ID 不变，不产生许可，也不留下任何状态。
+    #[tokio::test]
+    async fn conversation_control_off_matches_the_legacy_path() {
+        type Run = (Vec<(u64, String)>, Vec<Result<u64, String>>, bool, usize);
+        async fn run(config: serde_json::Value) -> Run {
+            let (addr, _) = serve(Arc::new(|cred, _| match cred {
+                1 => (200, restricted_stream()),
+                2 => (429, ACCOUNT_429.into()),
+                _ => (200, hello_stream()),
+            }))
+            .await;
+            let (provider, bodies) = capturing_provider(addr, config, &[1, 2, 3]);
+            let mut results = Vec::new();
+            let mut permits = false;
+            for id in ["a", "b"] {
+                let r = provider
+                    .call_api_stream(&conversation_body(id), None, None)
+                    .await;
+                permits |= r.as_ref().is_ok_and(|r| r.permit.is_some());
+                results.push(r.map(|r| r.credential_id).map_err(|e| e.to_string()));
+            }
+            let tracked = conversation_report(&provider).credentials.len();
+            (sent_conversations(&bodies), results, permits, tracked)
+        }
+        let legacy = run(priority_config(serde_json::json!({}))).await;
+        let off = run(priority_config(serde_json::json!({
+            "conversationControl": {"enabled": false, "mode": "gate", "limits": {"new10m": 1}}
+        })))
+        .await;
+        assert_eq!(legacy, off);
+        let (bodies, results, permits, tracked) = legacy;
+        assert_eq!(bodies, sent(&[(1, "a"), (2, "a"), (3, "a"), (3, "b")]));
+        assert_eq!(results, vec![Ok(3), Ok(3)]);
+        // Claude 请求本来就带 PR #6 的会话许可；关闭时两边一致（上面的 assert_eq 已比较）
+        assert!(permits);
+        assert_eq!(tracked, 0);
+    }
+
+    #[tokio::test]
+    async fn gate_rejects_new_conversations_locally_and_lets_known_ones_through() {
+        let (addr, _) = serve(Arc::new(|_, _| (200, hello_stream()))).await;
+        let (provider, bodies) =
+            capturing_provider(addr, gate(serde_json::json!({"new10m": 1})), &[1, 2]);
+        let call = |id: &str| {
+            let body = conversation_body(id);
+            let provider = &provider;
+            async move { provider.call_api(&body, None, None).await }
+        };
+        assert_eq!(call("a").await.unwrap().credential_id, 1);
+        // "b" 在 #1 是新 ID 且 #1 已满：发往上游之前改选 #2
+        assert_eq!(call("b").await.unwrap().credential_id, 2);
+        // 两个凭据都满：本地 429，不发往上游
+        let sink = RecordingSink::default();
+        let err = provider
+            .call_api(&conversation_body("c"), Some(&sink), None)
+            .await
+            .err()
+            .unwrap();
+        let rate_limit = err.downcast_ref::<UpstreamRateLimitError>().unwrap();
+        assert!(rate_limit.is_local());
+        assert_eq!(rate_limit.budget_reason(), Some("conversation_new_10m"));
+        let wait: u64 = rate_limit.retry_after().unwrap().parse().unwrap();
+        assert!((590..=600).contains(&wait), "retry-after {wait}");
+        assert_eq!(sink.attempts.lock()[0].2, outcome::LOCAL_RATE_LIMITED);
+        // 已有 ID 在超限时照常放行，并留在原凭据上
+        assert_eq!(call("a").await.unwrap().credential_id, 1);
+        assert_eq!(call("b").await.unwrap().credential_id, 2);
+        // 不改写、不复用：上游收到的始终是客户端的 ID，被拒绝的 "c" 从未发出
+        assert_eq!(
+            sent_conversations(&bodies),
+            sent(&[(1, "a"), (2, "b"), (1, "a"), (2, "b")])
+        );
+        let r = conversation_report(&provider);
+        let (c1, c2) = (&r.credentials[0], &r.credentials[1]);
+        let w1 = &c1.windows[0];
+        assert_eq!(
+            (w1.accepted_new, w1.rejected_new, c1.known24h, c1.rpm),
+            (1, 2, 1, 2)
+        );
+        let w2 = &c2.windows[0];
+        assert_eq!((w2.accepted_new, w2.rejected_new, c2.known24h), (1, 1, 1));
+        assert_eq!((c1.inflight_requests, c2.inflight_requests), (0, 0));
+        assert_eq!((c1.errors.local_limit, r.final_errors.local_limit), (2, 1));
+        assert_eq!(r.channel.windows[0].observed_new, 5);
+        // 被拒绝的 ID 没有进入 PR #6 的 Claude 会话窗口
+        assert_eq!(
+            entry_of(&provider, 1).budget_stats.session_stats.total24h,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn gate_returns_model_restricted_without_switching_or_replaying() {
+        let (addr, seen) = serve(Arc::new(|cred, _| {
+            if cred == 1 {
+                (200, restricted_stream())
+            } else {
+                (200, hello_stream())
+            }
+        }))
+        .await;
+        let (provider, bodies) = capturing_provider(addr, gate(serde_json::json!({})), &[1, 2]);
+        let err = provider
+            .call_api_stream(&conversation_body("a"), None, None)
+            .await
+            .err()
+            .unwrap();
+        let restricted = err
+            .downcast_ref::<UpstreamModelAccessRestrictedError>()
+            .expect("model_restricted goes straight to the client");
+        assert!(
+            restricted
+                .explanation
+                .contains("access to this model is restricted")
+        );
+        assert_eq!(*seen.lock(), vec![1]);
+        // 只熔断 (#1, 模型)：下一个请求照常由 #2 服务，渠道不受影响，也不算凭据失败
+        assert_eq!(
+            provider
+                .token_manager
+                .cached_model_support(1, Some("claude-sonnet-4.6")),
+            crate::kiro::token_manager::CachedModelSupport::Unsupported
+        );
+        let next = provider
+            .call_api_stream(&conversation_body("b"), None, None)
+            .await;
+        assert_eq!(next.unwrap().credential_id, 2);
+        assert_eq!(sent_conversations(&bodies), sent(&[(1, "a"), (2, "b")]));
+        assert_eq!(entry_of(&provider, 1).failure_count, 0);
+        let r = conversation_report(&provider);
+        let c1 = &r.credentials[0];
+        assert_eq!(
+            (c1.errors.model_restricted, c1.model_restricted_stops),
+            (1, 1)
+        );
+        assert_eq!(
+            (r.credentials[1].replays_in, r.final_errors.model_restricted),
+            (0, 1)
+        );
+    }
+
+    /// observe 不改变结果：model_restricted 和账号级 429 照旧换凭据，只计数。
+    #[tokio::test]
+    async fn observe_keeps_legacy_failover_and_counts_replays_by_class() {
+        let (addr, seen) = serve(Arc::new(|cred, _| match cred {
+            1 => (200, restricted_stream()),
+            2 => (429, ACCOUNT_429.into()),
+            _ => (200, hello_stream()),
+        }))
+        .await;
+        let config = priority_config(serde_json::json!({
+            "conversationControl": {"enabled": true, "limits": {"new10m": 1}}
+        }));
+        let (provider, bodies) = capturing_provider(addr, config, &[1, 2, 3]);
+        let result = provider
+            .call_api_stream(&conversation_body("a"), None, None)
+            .await
+            .unwrap();
+        assert_eq!(result.credential_id, 3);
+        assert_eq!(*seen.lock(), vec![1, 2, 3]);
+        assert_eq!(
+            sent_conversations(&bodies),
+            sent(&[(1, "a"), (2, "a"), (3, "a")])
+        );
+        let r = conversation_report(&provider);
+        let [c1, c2, c3] = &r.credentials[..] else {
+            panic!("three credentials")
+        };
+        assert_eq!(
+            (
+                c1.errors.model_restricted,
+                c1.model_restricted_would_stop,
+                c1.model_restricted_stops
+            ),
+            (1, 1, 0)
+        );
+        assert_eq!(
+            (c1.replays_in, c2.errors.upstream429, c2.replays_in),
+            (0, 1, 1)
+        );
+        assert_eq!(
+            (
+                c3.replays_in,
+                c3.inflight_requests,
+                c3.inflight_conversations
+            ),
+            (1, 1, 1)
+        );
+        // 每个凭据各自把 "a" 记为新增，按凭据计数，不跨凭据合并
+        assert_eq!(r.channel.windows[0].accepted_new, 3);
+        assert_eq!(r.channel.windows[0].would_reject_new, 0);
+        assert_eq!(r.final_errors, Default::default());
+        drop(result);
+        assert_eq!(
+            conversation_report(&provider).credentials[2].inflight_requests,
+            0
+        );
+    }
+
+    /// 本地预算在 conversationId 准入之后拒绝：撤销准入，不占新增名额。
+    #[tokio::test]
+    async fn local_budget_rejection_rolls_back_the_conversation_admission() {
+        let (addr, _) = serve(Arc::new(|_, _| (200, hello_stream()))).await;
+        let (provider, _bodies) =
+            capturing_provider(addr, gate(serde_json::json!({"new10m": 2})), &[1, 2]);
+        let cfg = serde_json::from_str(r#"{"maxConcurrency":1}"#).unwrap();
+        provider
+            .token_manager()
+            .update_credential(1, None, None, None, None, None, None, None, cfg)
+            .unwrap();
+        let holder = provider
+            .call_api_with_retry(&conversation_body("a"), true, None, None, &|| 1)
+            .await
+            .unwrap();
+        assert_eq!(holder.credential_id, 1);
+        let b = provider.call_api(&conversation_body("b"), None, None).await;
+        assert_eq!(b.unwrap().credential_id, 2);
+        let c1 = conversation_report(&provider).credentials.remove(0);
+        assert_eq!((c1.known24h, c1.windows[0].observed_new, c1.rpm), (1, 1, 1));
+        assert_eq!((c1.errors.concurrency, c1.inflight_requests), (1, 1));
+        drop(holder);
+        // 撤销的 "b" 没有占用 #1 的名额（上限 2）："d" 还能准入，"e" 才超限
+        let control = provider.token_manager.conversation_control();
+        let ident = RequestIdentity::default();
+        assert!(control.admit(1, "d", ident).unwrap().is_some());
+        assert_eq!(
+            control.admit(1, "e", ident).unwrap_err().0,
+            "conversation_new_10m"
+        );
+    }
+
+    /// HTTP 入口：按凭据记录会话来源和客户端 Key；gate 拒绝返回本地 429。
+    #[tokio::test]
+    async fn http_requests_record_session_source_and_client_key() {
+        use crate::admin::ClientKeyManager;
+        use crate::kiro::conversation_control::UserStats;
+
+        let (addr, seen) = serve(Arc::new(|_, _| (200, hello_stream()))).await;
+        let provider = Arc::new(provider(addr, gate(serde_json::json!({"new10m": 2})), &[1]));
+        let keys = Arc::new(ClientKeyManager::new());
+        let key = keys.create("test".into(), None, None);
+        let app = crate::anthropic::create_router(
+            Some(provider.clone()),
+            false,
+            Default::default(),
+            Some(keys.clone()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let send = |content: &str| {
+            client
+                .post(format!("http://{addr}/v1/messages"))
+                .header("x-api-key", &key.key)
+                .json(&serde_json::json!({
+                    "model": "claude-sonnet-4-6", "max_tokens": 32,
+                    "messages": [{"role": "user", "content": content}]
+                }))
+        };
+        let sid = "00000000-0000-4000-8000-000000000002";
+        for request in [
+            send("one").header("x-session-id", sid),
+            send("two"),
+            // 同一会话的后续轮次不是新增
+            send("one more").header("x-session-id", sid),
+        ] {
+            assert_eq!(request.send().await.unwrap().status(), 200);
+        }
+        let r = send("three").send().await.unwrap();
+        assert_eq!(r.status(), 429);
+        assert!(r.headers().contains_key("retry-after"));
+        assert!(r.text().await.unwrap().contains("new conversation"));
+        assert_eq!(seen.lock().len(), 3);
+        let report = conversation_report(&provider);
+        let c1 = &report.credentials[0];
+        let w = &c1.windows[0];
+        assert_eq!(
+            (w.client_new, w.derived_new, w.accepted_new, w.rejected_new),
+            (1, 2, 2, 1)
+        );
+        assert_eq!(
+            c1.users,
+            vec![UserStats {
+                key_id: Some(key.id),
+                observed_new24h: 3,
+                accepted_new24h: 2,
+                rejected_new24h: 1,
+                would_reject_new24h: 0,
+            }]
+        );
+        task.abort();
     }
 }

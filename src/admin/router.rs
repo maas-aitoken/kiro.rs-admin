@@ -24,7 +24,7 @@ use super::{
         poll_idc_login, poll_idc_relogin, poll_social_login, poll_social_relogin,
         pull_update_image, replace_model_mappings, reset_all_success_count, reset_client_key_stats,
         reset_failure_count, reset_success_count, rollback_image_update, rotate_client_key,
-        set_account_throttle_config, set_client_key_disabled, set_client_key_max_credits, set_session_affinity_config, get_session_affinity_config, get_cache_metering_config, set_cache_metering_config, get_custom_headers, set_custom_headers, set_credential_disabled,
+        set_account_throttle_config, set_client_key_disabled, set_client_key_max_credits, set_session_affinity_config, get_session_affinity_config, get_conversation_control, set_conversation_control, get_cache_metering_config, set_cache_metering_config, get_custom_headers, set_custom_headers, set_credential_disabled,
         get_self_heal_config, set_self_heal_config, get_model_api_retry_config,
         set_model_api_retry_config, get_upstream_timeouts_config, set_upstream_timeouts_config,
         set_credential_overage, set_credential_priority, set_global_proxy, set_load_balancing_mode,
@@ -132,6 +132,10 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route(
             "/config/session-affinity",
             get(get_session_affinity_config).put(set_session_affinity_config),
+        )
+        .route(
+            "/config/conversation-control",
+            get(get_conversation_control).put(set_conversation_control),
         )
         .route(
             "/config/self-heal",

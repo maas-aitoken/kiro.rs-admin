@@ -6,16 +6,16 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### 🔧 变更 — CI/CD 工作流（镜像改由自托管 runner 推送 Harbor，新增 PR 校验）
+### 🔧 变更 — CI/CD 工作流（镜像改由自托管 runner 推送 Harbor）
 
 - 镜像构建改为 `build-push-harbor.yml`，跑在自托管的东京 runner（标签 `self-hosted, overseas`）上，推送到 `registry.intsig.net/noc_maas/kiro-rs`：
   - master 每次推送产出 `master-<sha12>` 与 `master-latest`（测试环境用）。
   - 在 master 的提交上打 `release-*` tag，产出同名镜像与 `prod-latest`（生产环境用）；tag 不在 master 上时直接失败。
   - 该工作流不允许加 `pull_request` 触发：仓库公开，fork 的 PR 不能在自托管机器上执行。
 - 删除 `docker-build.yaml`：不再向 GHCR 推送 beta 镜像。**使用 `ghcr.io/<owner>/kiro-rs:beta` 的部署需要改用 Harbor 镜像**。
-- 新增 `ci.yml`：PR 与 master 推送都在 GitHub 托管 runner 上跑 `cargo fmt --check`、`cargo clippy -D warnings`、`cargo test`，以及 admin-ui 的 `bun run build`（含 `tsc -b` 类型检查）。
+- 与 new-api 一致，只启用 Harbor 镜像构建。`ci.yml`（新增：fmt / clippy / test / admin-ui 构建）、`build.yaml`、`release.yaml` 保留文件但在仓库中禁用，需要时用 `gh workflow enable` 打开。
 - `release.yaml` 的多架构 manifest 由弃用的 `docker manifest create/push` 改为 `docker buildx imagetools create`。
-- 供应链加固：所有 GitHub Action 固定到 commit SHA；每个 job 显式声明最小 `permissions` 与 `timeout-minutes`；新增 `.github/dependabot.yml`（cargo / admin-ui bun / github-actions 每周检查）。
+- 所有 GitHub Action 固定到 commit SHA；每个 job 显式声明最小 `permissions` 与 `timeout-minutes`。
 
 ### 🔧 修复 — 模型过载放大请求、429 误标风控、`no_claude` 无法恢复
 

@@ -446,6 +446,13 @@ pub struct Config {
     #[serde(default = "default_session_affinity_ttl_secs")]
     pub session_affinity_ttl_secs: u64,
 
+    /// conversationId 观测与限制（总开关默认关闭；关闭时不写入 config.json）。
+    #[serde(
+        default,
+        skip_serializing_if = "crate::kiro::conversation_control::Config::is_default"
+    )]
+    pub conversation_control: crate::kiro::conversation_control::Config,
+
     /// 自定义响应头规则（/v1 与 /cc/v1 响应统一注入，Admin 可热更新）。
     #[serde(default = "crate::model::custom_headers::default_custom_headers")]
     pub custom_headers: Vec<crate::model::custom_headers::CustomHeaderRule>,
@@ -760,6 +767,7 @@ impl Default for Config {
             suspended_ban_keywords: Vec::new(),
             session_affinity_enabled: true,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            conversation_control: Default::default(),
             custom_headers: crate::model::custom_headers::default_custom_headers(),
             cache_metering_enabled: true,
             cache_metering_capacity: default_cache_metering_capacity(),

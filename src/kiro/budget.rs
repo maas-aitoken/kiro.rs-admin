@@ -123,10 +123,12 @@ impl Drop for Waiting<'_> {
 
 #[derive(Debug)]
 pub struct Permit {
-    meter: Meter,
+    /// None：只携带 conversationId 名额，不涉及本凭据的 token / 会话预算
+    meter: Option<Meter>,
     reserved: u64,
     track_tokens: bool,
     session: Option<session_budget::Key>,
+    conversation: Option<super::conversation_control::Ticket>,
     active: bool,
 }
 
@@ -257,23 +259,57 @@ impl Meter {
             w.totals.tpm_reserved += estimate;
         }
         Ok(Permit {
-            meter: self.clone(),
+            meter: Some(self.clone()),
             reserved: estimate,
             track_tokens,
             session,
+            conversation: None,
             active: true,
         })
     }
 }
 
 impl Permit {
+    /// 把 conversationId 名额挂到本次请求的许可上，随许可一起在请求结束时释放。
+    /// 没有名额时原样返回：关闭 conversationId 观测时调用方拿到的仍是原来的值。
+    pub(crate) fn with_conversation(
+        permit: Option<Self>,
+        ticket: Option<super::conversation_control::Ticket>,
+    ) -> Option<Self> {
+        let Some(ticket) = ticket else {
+            return permit;
+        };
+        let mut permit = permit.unwrap_or(Self {
+            meter: None,
+            reserved: 0,
+            track_tokens: false,
+            session: None,
+            conversation: None,
+            active: true,
+        });
+        permit.conversation = Some(ticket);
+        Some(permit)
+    }
+
+    /// 请求即将发往上游：conversationId 准入不再在许可释放时撤销。
+    pub(crate) fn commit_conversation(&mut self) {
+        if let Some(ticket) = self.conversation.as_mut() {
+            ticket.commit();
+        }
+    }
+
     // Called by the same accounting hook as the original usage ledger. Only settle once.
     pub fn settle(&mut self, plain: u64, read: u64, write: u64) {
         if !self.active {
             return;
         }
         self.active = false;
-        let shared = &self.meter.0;
+        // Releases the conversationId slot, if any.
+        self.conversation = None;
+        let Some(meter) = self.meter.as_ref() else {
+            return;
+        };
+        let shared = &meter.0;
         let mut w = shared.window.lock();
         if self.track_tokens {
             let now = Instant::now();

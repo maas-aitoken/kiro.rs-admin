@@ -6,6 +6,23 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### 🔧 变更 — 对外错误信息不再出现 kiro
+
+- 返回给调用方的错误信息（Anthropic / OpenAI 接口，含流式错误事件和 Responses 的 failed 事件）里出现 `kiro`（不区分大小写）时，整条换成按错误类型给出的通用文案（如 `Upstream API request failed.`、`Invalid request.`），原始错误只写日志和请求追踪。不含 kiro 的错误原样返回，状态码不变；Admin API 不受影响。
+
+### ✨ 新功能 — conversationId 观测与限制（默认关闭，升级后行为不变）
+
+- 新增 `conversationControl` 配置：`enabled`（默认 `false`）、`mode`（`observe` 默认 / `gate`）、`scope`（只支持 `credential`）、`limits.new10m` / `new30m` / `new1h` / `new6h` / `new24h`（0 表示不限）。关闭时每个挂点只读一次开关就返回，请求走原有路径，会话 ID 不变；值为默认时不写入 `config.json`。
+- 按凭据统计 10 分钟 / 30 分钟 / 1 小时 / 6 小时 / 24 小时窗口内的新增 ID（observed / accepted / rejected / would-reject，按 client / derived 来源拆分）、活跃 ID、在途请求与在途会话、最近 60 秒请求数、gate 原因、跨凭据重放次数；按客户端 Key 拆分新增 ID 只用于诊断。本实例和分组只做汇总观测。
+- `gate`：只拒绝本凭据没见过且超出窗口上限的新 ID，已有 ID 一律放行；被拒绝时在发往上游之前改选其它凭据，全部超限才返回本地 429。model_restricted 后不再换凭据重放，直接返回 403，只熔断该 (凭据, 模型)。
+- 本地 RPM、并发、其它本地上限、上游 429、model_restricted 分开计数（按凭据的每次尝试，和最终返回给客户端的错误）。
+- Admin API 新增 `GET` / `PUT /api/admin/config/conversation-control`。
+- gate 准入在请求发往上游时才确认：之前任何失败（本地预算拒绝、token 刷新 / profileArn / 端点解析失败、客户端在排队时断开）都撤销准入，不占用新增名额。
+- 已经发往过上游的请求换号重试（如账号级 429 后换号）不再被新凭据当作新会话拒绝，也不会用长达窗口的 `Retry-After` 盖掉原来的上游 429。
+- 所有凭据都不可用时，若其它凭据只是本地 RPM 打满或正在冷却且更早恢复，`Retry-After` 取它们的等待时间。
+- `localRpm` 按凭据计数（本地 RPM 导致选号失败时给每个 RPM 已满的候选凭据各记一次）；`replaysIn` 只统计上游收到过的重发。
+- 窗口上限最大 65536，PUT 拒绝更大的值；并发的配置更新串行执行；关闭后不再残留统计；统计接口在锁外聚合，不拖慢请求；ID 被淘汰后又进来时在途计数不再偏低。
+
 ### 🔧 变更 — CI/CD 工作流（镜像改由自托管 runner 推送 Harbor）
 
 - 镜像构建改为 `build-push-harbor.yml`，跑在自托管的东京 runner（标签 `self-hosted, overseas`）上，推送到 `registry.intsig.net/noc_maas/kiro-rs`：

@@ -24,6 +24,7 @@ use super::{
         ClientKeyItem, ClientKeysResponse, CompleteSocialLoginRequest, CreateClientKeyRequest,
         CreateClientKeyResponse, CredentialResponseTestRequest, GlobalProxyResponse,
         ProxyCheckUrlRequest, SetAccountThrottleConfigRequest, SetDisabledRequest, SetSessionAffinityConfigRequest, SetCacheMeteringConfigRequest, SetCustomHeadersRequest,
+        SetConversationControlRequest,
         SetModelApiRetryConfigRequest, SetSelfHealConfigRequest, SetUpstreamTimeoutsConfigRequest,
         SetGlobalProxyRequest, SetLoadBalancingModeRequest, SetLogGovernanceConfigRequest,
         SetMonitorConfigRequest, TestMonitorNotificationRequest,
@@ -665,6 +666,24 @@ pub async fn set_session_affinity_config(
     Json(payload): Json<SetSessionAffinityConfigRequest>,
 ) -> impl IntoResponse {
     match state.service.set_session_affinity_config(payload) {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// GET /api/admin/config/conversation-control
+/// 获取 conversationId 观测配置与统计（按凭据、分组和本实例汇总）
+pub async fn get_conversation_control(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(state.service.get_conversation_control())
+}
+
+/// PUT /api/admin/config/conversation-control
+/// 局部更新 conversationId 观测配置
+pub async fn set_conversation_control(
+    State(state): State<AdminState>,
+    Json(payload): Json<SetConversationControlRequest>,
+) -> impl IntoResponse {
+    match state.service.set_conversation_control(payload) {
         Ok(response) => Json(response).into_response(),
         Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
     }

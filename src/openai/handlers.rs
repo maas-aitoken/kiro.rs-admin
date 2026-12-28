@@ -794,6 +794,7 @@ impl AnthropicSseTranslator for ChatStreamTranslator {
 
     fn stream_error(&mut self, message: String) -> Vec<Bytes> {
         self.done = true;
+        let message = crate::common::client_error::client_safe_message("server_error", message);
         vec![
             chat_data_sse(json!({
                 "error": { "message": message, "type": "server_error" }
@@ -1460,6 +1461,7 @@ impl AnthropicSseTranslator for ResponsesStreamTranslator {
         self.done = true;
         let mut out = self.ensure_created();
         let mut response = self.created_response("failed", Vec::new(), "");
+        let message = crate::common::client_error::client_safe_message("server_error", message);
         response["error"] = json!({ "code": "server_error", "message": message });
         out.push(self.emit(
             "response.failed",

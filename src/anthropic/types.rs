@@ -21,11 +21,15 @@ pub struct ErrorDetail {
 
 impl ErrorResponse {
     /// 创建新的错误响应
+    ///
+    /// 文案含上游平台或账号池等内部信息时替换为通用文案（见 `common::client_error`）。
     pub fn new(error_type: impl Into<String>, message: impl Into<String>) -> Self {
+        let error_type = error_type.into();
+        let message = crate::common::client_error::client_safe_message(&error_type, message.into());
         Self {
             error: ErrorDetail {
-                error_type: error_type.into(),
-                message: message.into(),
+                error_type,
+                message,
             },
         }
     }

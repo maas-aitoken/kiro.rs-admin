@@ -1489,10 +1489,12 @@ fn append_credit_usage(usage: &mut Value, parts: &AssistantParts) {
 }
 
 pub fn openai_error(message: impl Into<String>, error_type: impl Into<String>) -> Value {
+    let error_type = error_type.into();
+    let message = crate::common::client_error::client_safe_message(&error_type, message.into());
     json!({
         "error": {
-            "message": message.into(),
-            "type": error_type.into(),
+            "message": message,
+            "type": error_type,
             "param": null,
             "code": null
         }

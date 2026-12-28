@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod budget;
+pub mod conversation_control;
 pub mod credential_dedup;
 pub mod endpoint;
 pub mod error;

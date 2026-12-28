@@ -1390,6 +1390,8 @@ impl SseStateManager {
         }
         self.message_delta_sent = true;
         self.message_ended = true;
+        let message =
+            crate::common::client_error::client_safe_message(error_type, message.to_string());
         events.push(SseEvent::new(
             "error",
             json!({

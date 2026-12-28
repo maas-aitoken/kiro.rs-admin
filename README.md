@@ -217,6 +217,8 @@ curl http://127.0.0.1:8990/v1/messages/count_tokens \
   }'
 ```
 
+返回给调用方的错误信息（Anthropic / OpenAI 两种接口，含流式错误事件）里出现 `kiro`（不区分大小写）时，整条换成按错误类型给出的通用文案，例如 `Upstream API request failed.`；原始错误只写日志和请求追踪。其它内容原样返回，Admin API 不受影响。
+
 <a id="api-routes"></a>
 
 ## API 路由

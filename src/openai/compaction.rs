@@ -741,6 +741,7 @@ fn render_json(outcome: Outcome, model: &str) -> Response {
             usage,
         } => {
             let mut response = response_object(&id, model, "failed", Vec::new(), usage);
+            let message = crate::common::client_error::client_safe_message("server_error", message);
             response["error"] = json!({ "code": code, "message": message });
             response
         }
@@ -790,6 +791,7 @@ fn render_stream(outcome: Outcome, model: &str) -> Response {
             usage,
         } => {
             let mut response = response_object(&id, model, "failed", Vec::new(), usage);
+            let message = crate::common::client_error::client_safe_message("server_error", message);
             response["error"] = json!({ "code": code, "message": message });
             emit("response.failed", json!({ "response": response }));
         }
@@ -838,14 +840,7 @@ fn error_response(
 ) -> Response {
     (
         status,
-        Json(json!({
-            "error": {
-                "message": message.into(),
-                "type": error_type.into(),
-                "param": null,
-                "code": null,
-            }
-        })),
+        Json(super::types::openai_error(message, error_type)),
     )
         .into_response()
 }

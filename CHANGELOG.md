@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### 🔧 变更 — 对外错误信息不再出现 kiro
+
+- 返回给调用方的错误信息（Anthropic / OpenAI 接口，含流式错误事件和 Responses 的 failed 事件）里出现 `kiro`（不区分大小写）时，整条换成按错误类型给出的通用文案（如 `Upstream API request failed.`、`Invalid request.`），原始错误只写日志和请求追踪。不含 kiro 的错误原样返回，状态码不变；Admin API 不受影响。
+
 ### ✨ 新功能 — conversationId 观测与限制（默认关闭，升级后行为不变）
 
 - 新增 `conversationControl` 配置：`enabled`（默认 `false`）、`mode`（`observe` 默认 / `gate`）、`scope`（只支持 `credential`）、`limits.new10m` / `new30m` / `new1h` / `new6h` / `new24h`（0 表示不限）。关闭时每个挂点只读一次开关就返回，请求走原有路径，会话 ID 不变；值为默认时不写入 `config.json`。

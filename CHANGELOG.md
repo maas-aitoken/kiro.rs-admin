@@ -13,6 +13,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - `gate`：只拒绝本凭据没见过且超出窗口上限的新 ID，已有 ID 一律放行；被拒绝时在发往上游之前改选其它凭据，全部超限才返回本地 429。model_restricted 后不再换凭据重放，直接返回 403，只熔断该 (凭据, 模型)。
 - 本地 RPM、并发、其它本地上限、上游 429、model_restricted 分开计数（按凭据的每次尝试，和最终返回给客户端的错误）。
 - Admin API 新增 `GET` / `PUT /api/admin/config/conversation-control`。
+- gate 准入在请求发往上游时才确认：之前任何失败（本地预算拒绝、token 刷新 / profileArn / 端点解析失败、客户端在排队时断开）都撤销准入，不占用新增名额。
+- 已经发往过上游的请求换号重试（如账号级 429 后换号）不再被新凭据当作新会话拒绝，也不会用长达窗口的 `Retry-After` 盖掉原来的上游 429。
+- 所有凭据都不可用时，若其它凭据只是本地 RPM 打满或正在冷却且更早恢复，`Retry-After` 取它们的等待时间。
+- `localRpm` 按凭据计数（本地 RPM 导致选号失败时给每个 RPM 已满的候选凭据各记一次）；`replaysIn` 只统计上游收到过的重发。
+- 窗口上限最大 65536，PUT 拒绝更大的值；并发的配置更新串行执行；关闭后不再残留统计；统计接口在锁外聚合，不拖慢请求；ID 被淘汰后又进来时在途计数不再偏低。
 
 ### 🔧 变更 — CI/CD 工作流（镜像改由自托管 runner 推送 Harbor）
 

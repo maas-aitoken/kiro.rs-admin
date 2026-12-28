@@ -291,6 +291,13 @@ impl Permit {
         Some(permit)
     }
 
+    /// 请求即将发往上游：conversationId 准入不再在许可释放时撤销。
+    pub(crate) fn commit_conversation(&mut self) {
+        if let Some(ticket) = self.conversation.as_mut() {
+            ticket.commit();
+        }
+    }
+
     // Called by the same accounting hook as the original usage ledger. Only settle once.
     pub fn settle(&mut self, plain: u64, read: u64, write: u64) {
         if !self.active {

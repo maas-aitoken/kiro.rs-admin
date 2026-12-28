@@ -24,6 +24,8 @@ const DAY: u32 = 86_400;
 const RPM_WINDOW: Duration = Duration::from_secs(60);
 /// 每个凭据最多保留的不同 ID、新增事件与 RPM 时间戳数量，超出时淘汰最旧的。
 const CAPACITY: usize = 65_536;
+/// 单个窗口上限的最大值：每个凭据最多记住 [`CAPACITY`] 个已接受的新 ID，更大的上限无法执行。
+pub const MAX_LIMIT: u32 = CAPACITY as u32;
 const TOP_USERS: usize = 20;
 
 type Key = [u8; 16];
@@ -108,6 +110,16 @@ impl Limits {
             self.new24h,
         ]
     }
+
+    fn clamped(self) -> Self {
+        Self {
+            new10m: self.new10m.min(MAX_LIMIT),
+            new30m: self.new30m.min(MAX_LIMIT),
+            new1h: self.new1h.min(MAX_LIMIT),
+            new6h: self.new6h.min(MAX_LIMIT),
+            new24h: self.new24h.min(MAX_LIMIT),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +134,14 @@ pub struct Config {
 impl Config {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// 各窗口上限必须在 0..=[`MAX_LIMIT`] 内，超出的上限永远不会生效。
+    pub fn validate(&self) -> Result<(), String> {
+        match self.limits.as_array().into_iter().find(|v| *v > MAX_LIMIT) {
+            Some(v) => Err(format!("limits 每项必须在 0..={} 内: {}", MAX_LIMIT, v)),
+            None => Ok(()),
+        }
     }
 
     pub fn apply(&mut self, patch: Patch) {
@@ -349,11 +369,14 @@ struct NewEvent {
 struct Known {
     last: Instant,
     inflight: u64,
+    /// 每次（重新）记住这个 ID 时更新。ID 被淘汰后又进来时，旧准入的释放不会扣到新记录上。
+    generation: u64,
 }
 
 #[derive(Debug, Default)]
 struct CredentialState {
     known: HashMap<Key, Known>,
+    next_generation: u64,
     /// 按最近一次请求时间排序，用于过期和活跃数
     recent: BTreeSet<(Instant, Key)>,
     /// 最近 24 小时观测到的新 ID（含被拒绝的），按时间排序
@@ -440,20 +463,27 @@ impl CredentialState {
     }
 
     /// 准入一个请求。只有本凭据 24 小时内没见过的 ID 会被比较上限；被拒绝时不留下会话历史。
-    /// 成功时返回该 ID 之前的最近活跃时间（新 ID 为 None），供回滚使用。
+    /// `replay` 表示请求已经发往过其它凭据的上游（进行中的对话换号重试）：不按新会话拦截，
+    /// 仍计入本凭据的新增统计。成功时返回该 ID 之前的最近活跃时间（新 ID 为 None）和
+    /// 记录代次，供释放和回滚使用。
     fn admit(
         &mut self,
         cfg: &Config,
         key: Key,
         ident: RequestIdentity,
+        replay: bool,
         now: Instant,
-    ) -> Result<Option<Instant>, (&'static str, u64)> {
+    ) -> Result<(Option<Instant>, u64), (&'static str, u64)> {
         self.prune(now);
         let prev = self.known.get(&key).map(|k| k.last);
         if let Some(prev) = prev {
             self.recent.remove(&(prev, key));
         } else {
-            let hit = self.over_limit(cfg.limits.as_array(), now);
+            let hit = if replay {
+                None
+            } else {
+                self.over_limit(cfg.limits.as_array(), now)
+            };
             let mut event = NewEvent {
                 at: now,
                 key,
@@ -486,10 +516,15 @@ impl CredentialState {
                 self.evictions += 1;
             }
         }
+        if !self.known.contains_key(&key) {
+            self.next_generation += 1;
+        }
         let entry = self.known.entry(key).or_insert(Known {
             last: now,
             inflight: 0,
+            generation: self.next_generation,
         });
+        let generation = entry.generation;
         entry.last = now;
         entry.inflight += 1;
         if entry.inflight == 1 {
@@ -505,11 +540,12 @@ impl CredentialState {
             self.requests.pop_front();
         }
         self.requests.push_back(now);
-        Ok(prev)
+        Ok((prev, generation))
     }
 
-    fn release(&mut self, key: Key) {
+    fn release(&mut self, key: Key, generation: u64) {
         if let Some(k) = self.known.get_mut(&key)
+            && k.generation == generation
             && k.inflight > 0
         {
             k.inflight -= 1;
@@ -520,17 +556,17 @@ impl CredentialState {
         }
     }
 
-    /// 撤销一次刚完成的准入：本地预算或 token 刷新随后拒绝了请求，它没有发往上游。
+    /// 撤销一次准入：请求最终没有发往上游（本地预算拒绝、token 刷新失败、客户端断开等）。
     /// 期间同一会话又有请求用到这条记录时，只释放在途计数、保留记录。
-    fn rollback(&mut self, key: Key, at: Instant, prev: Option<Instant>) {
-        self.release(key);
+    fn rollback(&mut self, key: Key, at: Instant, prev: Option<Instant>, generation: u64) {
+        self.release(key, generation);
         if let Some(pos) = self.requests.iter().rposition(|t| *t == at) {
             self.requests.remove(pos);
         }
         if !self
             .known
             .get(&key)
-            .is_some_and(|k| k.last == at && k.inflight == 0)
+            .is_some_and(|k| k.generation == generation && k.last == at && k.inflight == 0)
         {
             return;
         }
@@ -554,8 +590,78 @@ impl CredentialState {
         }
     }
 
-    fn stats(&mut self, id: u64, cfg: &Config, now: Instant) -> CredentialStats {
+    /// 在锁内复制统计要用的数据；聚合在锁外做，不拖慢同一凭据上的准入。
+    fn snapshot(&mut self, now: Instant) -> Snapshot {
         self.prune(now);
+        Snapshot {
+            known24h: self.known.len() as u64,
+            events: self
+                .events
+                .iter()
+                .map(|e| EventSample {
+                    at: e.at,
+                    user: e.user,
+                    source: e.source,
+                    outcome: e.outcome,
+                })
+                .collect(),
+            recent: self.recent.iter().map(|(t, _)| *t).collect(),
+            inflight_requests: self.inflight_requests,
+            inflight_conversations: self.inflight_conversations,
+            peak_inflight_requests: self.peak_inflight_requests,
+            peak_inflight_conversations: self.peak_inflight_conversations,
+            rpm: self.requests.len() as u64,
+            gate_rejected: self.gate_rejected,
+            gate_would_reject: self.gate_would_reject,
+            last_gate: self.last_gate,
+            errors: self.errors,
+            replays_in: self.replays_in,
+            model_restricted_stops: self.model_restricted_stops,
+            model_restricted_would_stop: self.model_restricted_would_stop,
+            evictions: self.evictions,
+        }
+    }
+
+    #[cfg(test)]
+    fn stats(&mut self, id: u64, cfg: &Config, now: Instant) -> CredentialStats {
+        self.snapshot(now).stats(id, cfg, now)
+    }
+}
+
+/// 新增事件中统计要用的字段。
+#[derive(Debug, Clone, Copy)]
+struct EventSample {
+    at: Instant,
+    user: Option<u64>,
+    source: Source,
+    outcome: Outcome,
+}
+
+/// 某一时刻单个凭据状态的副本，在锁外聚合成 [`CredentialStats`]。
+#[derive(Debug)]
+struct Snapshot {
+    known24h: u64,
+    /// 按时间排序
+    events: Vec<EventSample>,
+    /// 各已知 ID 的最近请求时间，升序
+    recent: Vec<Instant>,
+    inflight_requests: u64,
+    inflight_conversations: u64,
+    peak_inflight_requests: u64,
+    peak_inflight_conversations: u64,
+    rpm: u64,
+    gate_rejected: [u64; 5],
+    gate_would_reject: [u64; 5],
+    last_gate: Option<(&'static str, Instant)>,
+    errors: ErrorCounts,
+    replays_in: u64,
+    model_restricted_stops: u64,
+    model_restricted_would_stop: u64,
+    evictions: u64,
+}
+
+impl Snapshot {
+    fn stats(&self, id: u64, cfg: &Config, now: Instant) -> CredentialStats {
         let windows = WINDOWS
             .iter()
             .zip(cfg.limits.as_array())
@@ -567,7 +673,7 @@ impl CredentialState {
                     ..Default::default()
                 };
                 let start = self.events.partition_point(|e| !within(now, e.at, w.secs));
-                for e in self.events.range(start..) {
+                for e in &self.events[start..] {
                     s.observed_new += 1;
                     match e.outcome {
                         Outcome::Accepted => s.accepted_new += 1,
@@ -587,7 +693,7 @@ impl CredentialState {
                     .recent
                     .iter()
                     .rev()
-                    .take_while(|(t, _)| within(now, *t, w.secs))
+                    .take_while(|t| within(now, **t, w.secs))
                     .count() as u64;
                 s
             })
@@ -610,13 +716,13 @@ impl CredentialState {
         }
         CredentialStats {
             id,
-            known24h: self.known.len() as u64,
+            known24h: self.known24h,
             windows,
             inflight_requests: self.inflight_requests,
             inflight_conversations: self.inflight_conversations,
             peak_inflight_requests: self.peak_inflight_requests,
             peak_inflight_conversations: self.peak_inflight_conversations,
-            rpm: self.requests.len() as u64,
+            rpm: self.rpm,
             gate_reasons: gate_reasons(&self.gate_rejected, &self.gate_would_reject),
             last_gate_reason: self.last_gate.map(|(r, _)| r),
             last_gate_ago_secs: self
@@ -722,28 +828,44 @@ fn aggregate<'a>(items: impl Iterator<Item = &'a CredentialStats>, cfg: &Config)
     agg
 }
 
-/// 一次准入占用的在途名额，随请求结束释放（Drop）。本地预算等随后拒绝了这次请求时调用
-/// [`Self::rollback`]，不留下会话记录。
+/// 一次准入占用的在途名额。请求即将发往上游时调用 [`Self::commit`]，之后 Drop 只释放在途名额；
+/// 没有 commit 就被 Drop（本地预算拒绝、profileArn 或端点解析失败、客户端在排队时断开等）
+/// 视为请求没有发出，撤销这次准入，不占用新增名额、不留下会话记录。
 #[derive(Debug)]
 pub struct Ticket {
     state: Arc<Mutex<CredentialState>>,
     key: Key,
     at: Instant,
     prev: Option<Instant>,
+    generation: u64,
+    committed: bool,
     done: bool,
 }
 
 impl Ticket {
+    /// 请求即将发往上游：这次准入不再撤销。
+    pub fn commit(&mut self) {
+        self.committed = true;
+    }
+
     pub fn rollback(mut self) {
         self.done = true;
-        self.state.lock().rollback(self.key, self.at, self.prev);
+        self.state
+            .lock()
+            .rollback(self.key, self.at, self.prev, self.generation);
     }
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        if !self.done {
-            self.state.lock().release(self.key);
+        if self.done {
+            return;
+        }
+        let mut state = self.state.lock();
+        if self.committed {
+            state.release(self.key, self.generation);
+        } else {
+            state.rollback(self.key, self.at, self.prev, self.generation);
         }
     }
 }
@@ -755,10 +877,20 @@ pub struct ConversationControl {
     config: RwLock<Config>,
     states: Mutex<HashMap<u64, Arc<Mutex<CredentialState>>>>,
     final_errors: Mutex<ErrorCounts>,
+    /// 串行化配置更新（读取 → 合并 → 写盘 → 生效）
+    updates: Mutex<()>,
 }
 
 impl ConversationControl {
-    pub fn new(config: Config) -> Self {
+    pub fn new(mut config: Config) -> Self {
+        if let Err(e) = config.validate() {
+            tracing::warn!(
+                "conversationControl 配置无效（{}），超出的上限按 {} 执行",
+                e,
+                MAX_LIMIT
+            );
+            config.limits = config.limits.clamped();
+        }
         Self {
             enabled: AtomicBool::new(config.enabled),
             config: RwLock::new(config),
@@ -776,6 +908,11 @@ impl ConversationControl {
         *self.config.read()
     }
 
+    /// 配置更新期间持有，避免并发的局部更新互相覆盖、内存与 config.json 不一致。
+    pub fn lock_updates(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.updates.lock()
+    }
+
     /// 从开启切到关闭时丢弃全部状态。在途请求的名额释放到已脱离的状态上，不影响之后的统计。
     pub fn set_config(&self, config: Config) {
         let mut current = self.config.write();
@@ -787,34 +924,44 @@ impl ConversationControl {
         }
     }
 
-    fn state(&self, credential_id: u64) -> Arc<Mutex<CredentialState>> {
-        self.states.lock().entry(credential_id).or_default().clone()
+    /// 取凭据状态。在 `states` 锁内再确认一次开关：开关在调用方检查之后被关闭并清空时，
+    /// 不把新建的状态放回已清空的表里。
+    fn state(&self, credential_id: u64) -> Option<Arc<Mutex<CredentialState>>> {
+        let mut states = self.states.lock();
+        self.is_enabled()
+            .then(|| states.entry(credential_id).or_default().clone())
     }
 
     /// 在凭据 `credential_id` 上准入一个带 conversationId 的请求。关闭时直接返回 `Ok(None)`。
     /// gate 拒绝时返回 (原因, 建议等待秒数)，调用方跳过该凭据改选其它凭据（请求尚未发往上游）。
+    /// `replay`：本请求已经发往过其它凭据的上游，换号重试时不按新会话拦截。
     pub fn admit(
         &self,
         credential_id: u64,
         conversation_id: &str,
         ident: RequestIdentity,
+        replay: bool,
     ) -> Result<Option<Ticket>, (&'static str, u64)> {
         if !self.is_enabled() {
             return Ok(None);
         }
         let cfg = self.config();
         let key = digest(conversation_id);
-        let state = self.state(credential_id);
+        let Some(state) = self.state(credential_id) else {
+            return Ok(None);
+        };
         let mut guard = state.lock();
         // 在锁内取时间，同一凭据的事件按时间有序
         let now = Instant::now();
-        let prev = guard.admit(&cfg, key, ident, now)?;
+        let (prev, generation) = guard.admit(&cfg, key, ident, replay, now)?;
         drop(guard);
         Ok(Some(Ticket {
             state,
             key,
             at: now,
             prev,
+            generation,
+            committed: false,
             done: false,
         }))
     }
@@ -823,7 +970,9 @@ impl ConversationControl {
         if !self.is_enabled() {
             return;
         }
-        self.state(credential_id).lock().errors.add(class);
+        if let Some(state) = self.state(credential_id) {
+            state.lock().errors.add(class);
+        }
     }
 
     /// 请求已经发往另一个凭据的上游，现在改由 `credential_id` 重发。
@@ -831,7 +980,9 @@ impl ConversationControl {
         if !self.is_enabled() {
             return;
         }
-        self.state(credential_id).lock().replays_in += 1;
+        if let Some(state) = self.state(credential_id) {
+            state.lock().replays_in += 1;
+        }
     }
 
     /// 上游判定该凭据无权使用请求的模型。返回 true 时调用方应停止换凭据和重放，
@@ -841,7 +992,9 @@ impl ConversationControl {
             return false;
         }
         let gate = self.config.read().mode == Mode::Gate;
-        let state = self.state(credential_id);
+        let Some(state) = self.state(credential_id) else {
+            return false;
+        };
         let mut s = state.lock();
         s.errors.add(ErrorClass::ModelRestricted);
         if gate {
@@ -885,10 +1038,12 @@ impl ConversationControl {
         let all: Vec<(CredentialStats, &Vec<String>)> = credentials
             .iter()
             .map(|(id, groups)| {
-                let stats = match states.get(id) {
-                    Some(state) => state.lock().stats(*id, &config, now),
-                    None => CredentialState::default().stats(*id, &config, now),
+                // 凭据锁只在这条语句内持有（复制数据），聚合在下一条语句、锁外进行
+                let snapshot = match states.get(id) {
+                    Some(state) => state.lock().snapshot(now),
+                    None => CredentialState::default().snapshot(now),
                 };
+                let stats = snapshot.stats(*id, &config, now);
                 (stats, groups)
             })
             .collect();
@@ -951,9 +1106,21 @@ mod tests {
         id: &str,
         at: Instant,
     ) -> Result<bool, (&'static str, u64)> {
-        let prev = s.admit(c, key(id), CLIENT, at)?;
-        s.release(key(id));
+        let (prev, generation) = s.admit(c, key(id), CLIENT, false, at)?;
+        s.release(key(id), generation);
         Ok(prev.is_some())
+    }
+
+    /// 当前记录的代次（ID 必须已知）。
+    fn generation(s: &CredentialState, id: &str) -> u64 {
+        s.known[&key(id)].generation
+    }
+
+    /// 模拟请求已发往上游后结束：commit 后释放，准入记录保留。
+    fn sent(admitted: Result<Option<Ticket>, (&'static str, u64)>) {
+        if let Some(mut ticket) = admitted.unwrap() {
+            ticket.commit();
+        }
     }
 
     fn window<'a>(stats: &'a CredentialStats, label: &str) -> &'a WindowStats {
@@ -1091,12 +1258,12 @@ mod tests {
         let at = |secs| t0 + Duration::from_secs(secs);
         hit(&mut s, &c, "a", t0).unwrap();
         // 新 ID：撤销后既不已知，也不计入新增、RPM 和 would-reject
-        let prev = s.admit(&c, key("b"), CLIENT, at(5)).unwrap();
-        s.rollback(key("b"), at(5), prev);
+        let (prev, generation) = s.admit(&c, key("b"), CLIENT, false, at(5)).unwrap();
+        s.rollback(key("b"), at(5), prev, generation);
         // 已知 ID：撤销后最近活跃时间恢复原值
-        let prev = s.admit(&c, key("a"), CLIENT, at(700)).unwrap();
+        let (prev, generation) = s.admit(&c, key("a"), CLIENT, false, at(700)).unwrap();
         assert_eq!(prev, Some(t0));
-        s.rollback(key("a"), at(700), prev);
+        s.rollback(key("a"), at(700), prev, generation);
         let stats = s.stats(1, &c, at(700));
         assert_eq!(stats.known24h, 1);
         assert_eq!(window(&stats, "10m").active, 0);
@@ -1122,15 +1289,16 @@ mod tests {
         let mut s = CredentialState::default();
         let t0 = Instant::now();
         for id in ["a", "a", "b"] {
-            s.admit(&c, key(id), CLIENT, t0).unwrap();
+            s.admit(&c, key(id), CLIENT, false, t0).unwrap();
         }
+        let (ga, gb) = (generation(&s, "a"), generation(&s, "b"));
         let stats = s.stats(1, &c, t0);
         assert_eq!(
             (stats.inflight_requests, stats.inflight_conversations),
             (3, 2)
         );
-        s.release(key("a"));
-        s.release(key("b"));
+        s.release(key("a"), ga);
+        s.release(key("b"), gb);
         let stats = s.stats(1, &c, t0 + Duration::from_secs(59));
         assert_eq!(
             (
@@ -1147,9 +1315,9 @@ mod tests {
             ),
             (3, 2)
         );
-        s.release(key("a"));
+        s.release(key("a"), ga);
         // 多余的释放不会让计数变成负数
-        s.release(key("a"));
+        s.release(key("a"), ga);
         let stats = s.stats(1, &c, t0 + Duration::from_secs(60));
         assert_eq!(
             (
@@ -1185,7 +1353,7 @@ mod tests {
     fn disabled_control_is_a_no_op_and_keeps_no_state() {
         let control = ConversationControl::new(Config::default());
         assert!(!control.is_enabled());
-        assert!(control.admit(1, "a", CLIENT).unwrap().is_none());
+        assert!(control.admit(1, "a", CLIENT, false).unwrap().is_none());
         control.record_error(1, ErrorClass::Upstream429);
         control.record_replay(1);
         assert!(!control.on_model_restricted(1));
@@ -1201,7 +1369,7 @@ mod tests {
         };
         control.set_config(gated_but_off);
         for id in ["a", "b", "c"] {
-            assert!(control.admit(1, id, CLIENT).unwrap().is_none());
+            assert!(control.admit(1, id, CLIENT, false).unwrap().is_none());
         }
         assert!(!control.on_model_restricted(1));
         assert!(control.states.lock().is_empty());
@@ -1210,9 +1378,9 @@ mod tests {
     #[test]
     fn turning_off_drops_state_and_outstanding_tickets_release_safely() {
         let control = ConversationControl::new(cfg(Mode::Gate, ten_minutes(1)));
-        let ticket = control.admit(1, "a", CLIENT).unwrap().unwrap();
+        let ticket = control.admit(1, "a", CLIENT, false).unwrap().unwrap();
         assert_eq!(
-            control.admit(1, "b", CLIENT).unwrap_err().0,
+            control.admit(1, "b", CLIENT, false).unwrap_err().0,
             "conversation_new_10m"
         );
         assert!(control.on_model_restricted(1));
@@ -1228,7 +1396,7 @@ mod tests {
             CredentialState::default().stats(1, &report.config, Instant::now())
         );
         // 关闭前的会话不再占用新增名额
-        assert!(control.admit(1, "b", CLIENT).unwrap().is_some());
+        assert!(control.admit(1, "b", CLIENT, false).unwrap().is_some());
     }
 
     #[test]
@@ -1238,14 +1406,14 @@ mod tests {
             source: Source::Derived,
             user: Some(8),
         };
-        drop(control.admit(1, "a", CLIENT).unwrap());
+        sent(control.admit(1, "a", CLIENT, false));
         // 共享凭据：另一个用户的新 ID 同样计入凭据 1 的窗口并被拒绝
-        assert!(control.admit(1, "b", derived).is_err());
-        drop(control.admit(2, "b", derived).unwrap());
+        assert!(control.admit(1, "b", derived, false).is_err());
+        sent(control.admit(2, "b", derived, false));
         control.record_error(2, ErrorClass::Upstream429);
         // 凭据 1 受限不影响凭据 2
         assert!(control.on_model_restricted(1));
-        assert!(control.admit(2, "b", CLIENT).unwrap().is_some());
+        assert!(control.admit(2, "b", CLIENT, false).unwrap().is_some());
         let report = control.report(&[
             (1, vec!["g1".into()]),
             (2, vec!["g1".into(), "g2".into()]),
@@ -1301,6 +1469,93 @@ mod tests {
         let report = control.report(&[(2, vec![])]);
         assert_eq!(report.credentials.len(), 1);
         assert_eq!(control.states.lock().len(), 1);
+    }
+
+    /// 准入后没发出去（客户端在排队时断开、profileArn 或端点解析失败等）就释放：退还新增名额。
+    #[test]
+    fn dropping_an_uncommitted_ticket_returns_the_new_conversation_slot() {
+        let control = ConversationControl::new(cfg(Mode::Gate, ten_minutes(1)));
+        drop(control.admit(1, "a", CLIENT, false).unwrap());
+        // 发出去之后才占用名额
+        let mut b = control.admit(1, "b", CLIENT, false).unwrap().unwrap();
+        b.commit();
+        drop(b);
+        assert_eq!(
+            control.admit(1, "c", CLIENT, false).unwrap_err().0,
+            "conversation_new_10m"
+        );
+        let report = control.report(&[(1, vec![])]);
+        let s = &report.credentials[0];
+        let w = &s.windows[0];
+        assert_eq!((w.observed_new, w.accepted_new, w.rejected_new), (2, 1, 1));
+        assert_eq!((s.known24h, s.inflight_requests, s.rpm), (1, 0, 1));
+    }
+
+    /// 已经发往过其它凭据上游的请求换号重试：不当作新会话拦截，但计入本凭据的新增。
+    #[test]
+    fn replay_of_a_sent_request_is_not_gated_but_is_counted() {
+        let control = ConversationControl::new(cfg(Mode::Gate, ten_minutes(1)));
+        sent(control.admit(2, "other", CLIENT, false));
+        assert!(control.admit(2, "a", CLIENT, false).is_err());
+        sent(control.admit(2, "a", CLIENT, true));
+        // 它占用了本凭据的新增名额，之后的新会话照常受限
+        assert!(control.admit(2, "c", CLIENT, false).is_err());
+        let report = control.report(&[(2, vec![])]);
+        let w = &report.credentials[0].windows[0];
+        assert_eq!((w.observed_new, w.accepted_new, w.rejected_new), (4, 2, 2));
+        // 之后 "a" 是本凭据的已知会话
+        assert!(control.admit(2, "a", CLIENT, false).unwrap().is_some());
+    }
+
+    /// ID 被遗忘后又被准入：旧请求结束时不扣新记录的在途计数。
+    #[test]
+    fn release_from_an_older_generation_does_not_touch_a_readmitted_id() {
+        let c = cfg(Mode::Observe, Limits::default());
+        let mut s = CredentialState::default();
+        let t0 = Instant::now();
+        let (_, old) = s.admit(&c, key("x"), CLIENT, false, t0).unwrap();
+        // 24 小时后 "x" 过期被遗忘（旧请求仍在途），随后又被准入
+        let later = t0 + Duration::from_secs(u64::from(DAY));
+        let (_, new) = s.admit(&c, key("x"), CLIENT, false, later).unwrap();
+        assert_ne!(old, new);
+        assert_eq!((s.inflight_requests, s.inflight_conversations), (1, 1));
+        s.release(key("x"), old);
+        assert_eq!((s.inflight_requests, s.inflight_conversations), (1, 1));
+        s.release(key("x"), new);
+        assert_eq!((s.inflight_requests, s.inflight_conversations), (0, 0));
+    }
+
+    #[test]
+    fn state_is_never_recreated_after_turning_off() {
+        let control = ConversationControl::new(cfg(Mode::Observe, Limits::default()));
+        sent(control.admit(1, "a", CLIENT, false));
+        control.set_config(Config::default());
+        assert!(control.state(1).is_none());
+        control.record_error(1, ErrorClass::Upstream429);
+        control.record_replay(1);
+        assert!(!control.on_model_restricted(1));
+        assert!(control.states.lock().is_empty());
+    }
+
+    #[test]
+    fn limits_above_capacity_are_rejected_or_clamped() {
+        let over = Limits {
+            new24h: MAX_LIMIT + 1,
+            ..Default::default()
+        };
+        assert!(cfg(Mode::Gate, over).validate().is_err());
+        let max = Limits {
+            new24h: MAX_LIMIT,
+            ..Default::default()
+        };
+        assert!(cfg(Mode::Gate, max).validate().is_ok());
+        // 启动时 config.json 里的超大上限按最大值执行
+        let huge = Limits {
+            new1h: u32::MAX,
+            ..Default::default()
+        };
+        let control = ConversationControl::new(cfg(Mode::Gate, huge));
+        assert_eq!(control.config().limits.new1h, MAX_LIMIT);
     }
 
     #[test]

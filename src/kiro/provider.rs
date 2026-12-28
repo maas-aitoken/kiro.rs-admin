@@ -1353,7 +1353,8 @@ impl KiroProvider {
         // 其余情况始终等于调用方传入的原始 body。
         let mut effective_body: Cow<'_, str> = Cow::Borrowed(request_body);
         let mut stripped_reasoning = false;
-        // 最近一次把本请求发往上游的凭据（conversationId 观测的跨凭据重放计数用）
+        // 最近一次把本请求发到上游并收到响应的凭据。用于 conversationId 的跨凭据重放计数，
+        // 以及换号重试时不把进行中的对话当成新会话拦截。连接失败等没到上游的尝试不算。
         let mut last_sent: Option<u64> = None;
         let conversation_control = self.token_manager.conversation_control();
 
@@ -1365,7 +1366,7 @@ impl KiroProvider {
             let attempt_start = Instant::now();
             // 获取调用上下文（绑定 index、credentials、token）
             let stage_acquire_start = Instant::now();
-            let (mut ctx, permit) = match self
+            let (mut ctx, mut permit) = match self
                 .token_manager
                 .acquire_with_budget(
                     model.as_deref(),
@@ -1374,6 +1375,7 @@ impl KiroProvider {
                     session.as_deref(),
                     Some(estimate),
                     ident,
+                    last_sent.is_some(),
                 )
                 .await
             {
@@ -1478,11 +1480,11 @@ impl KiroProvider {
             };
             let endpoint_name = endpoint.name();
 
-            // 同一请求（同一 conversationId）已经发往过另一个凭据的上游：记一次跨凭据重放
-            if session.is_some() && last_sent.is_some_and(|prev| prev != ctx.id) {
-                conversation_control.record_replay(ctx.id);
+            // 请求即将发往上游：conversationId 准入从这里起不再撤销。在这之前返回或换号
+            // （profileArn、端点解析失败等）时，许可释放会自动撤销准入。
+            if let Some(permit) = permit.as_mut() {
+                permit.commit_conversation();
             }
-            last_sent = Some(ctx.id);
 
             let stage_execute_start = Instant::now();
             let attempt_result = match self
@@ -1528,6 +1530,12 @@ impl KiroProvider {
             };
             let selected_proxy = attempt_result.proxy.clone();
             let response = attempt_result.response;
+
+            // 已收到上游响应。同一请求之前已经到过另一个凭据的上游时，记一次跨凭据重放。
+            if session.is_some() && last_sent.is_some_and(|prev| prev != ctx.id) {
+                conversation_control.record_replay(ctx.id);
+            }
+            last_sent = Some(ctx.id);
 
             let stage_execute = stage_execute_start.elapsed();
 
@@ -4371,6 +4379,49 @@ mod rate_limit_classification_tests {
         );
     }
 
+    /// gate：进行中的对话在 #1 收到账号级 429 后换到 #2。#2 的新增名额已满，但这不是新会话：
+    /// 照常在 #2 发出，不返回本地 429，计入 #2 的新增并记一次跨凭据重放。
+    #[tokio::test]
+    async fn gate_lets_a_failed_over_conversation_through_on_a_full_credential() {
+        let (addr, _) = serve(Arc::new(|cred, _| {
+            if cred == 1 {
+                (429, ACCOUNT_429.into())
+            } else {
+                (200, hello_stream())
+            }
+        }))
+        .await;
+        let (provider, bodies) =
+            capturing_provider(addr, gate(serde_json::json!({"new10m": 1})), &[1, 2]);
+        let control = provider.token_manager.conversation_control();
+        let mut other = control
+            .admit(2, "other", RequestIdentity::default(), false)
+            .unwrap()
+            .unwrap();
+        other.commit();
+        drop(other);
+
+        let result = provider
+            .call_api(&conversation_body("a"), None, None)
+            .await
+            .unwrap();
+        assert_eq!(result.credential_id, 2);
+        assert_eq!(sent_conversations(&bodies), sent(&[(1, "a"), (2, "a")]));
+        let r = conversation_report(&provider);
+        let c2 = &r.credentials[1];
+        let w2 = &c2.windows[0];
+        assert_eq!((w2.accepted_new, w2.rejected_new, c2.replays_in), (2, 0, 1));
+        assert_eq!(r.credentials[0].errors.upstream429, 1);
+        // 真正的新会话在 #2 仍受上限约束（#1 在冷却）
+        let err = provider
+            .call_api(&conversation_body("b"), None, None)
+            .await
+            .err()
+            .unwrap();
+        let rate_limit = err.downcast_ref::<UpstreamRateLimitError>().unwrap();
+        assert_eq!(rate_limit.budget_reason(), Some("conversation_new_10m"));
+    }
+
     #[tokio::test]
     async fn gate_returns_model_restricted_without_switching_or_replaying() {
         let (addr, seen) = serve(Arc::new(|cred, _| {
@@ -4504,9 +4555,11 @@ mod rate_limit_classification_tests {
         // 撤销的 "b" 没有占用 #1 的名额（上限 2）："d" 还能准入，"e" 才超限
         let control = provider.token_manager.conversation_control();
         let ident = RequestIdentity::default();
-        assert!(control.admit(1, "d", ident).unwrap().is_some());
+        let mut d = control.admit(1, "d", ident, false).unwrap().unwrap();
+        d.commit();
+        drop(d);
         assert_eq!(
-            control.admit(1, "e", ident).unwrap_err().0,
+            control.admit(1, "e", ident, false).unwrap_err().0,
             "conversation_new_10m"
         );
     }

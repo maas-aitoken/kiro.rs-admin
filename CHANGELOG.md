@@ -6,6 +6,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### 监控通知
+
+- 无 Claude 模型告警改为显示剩余可用账号数，以及移入 `no_claude` 分组的各账号用量和总额度，如 `908.88 / 1000（90.9%）`。无法获取有效额度时仍会通知。
+- 每个群机器人可通过 `alertTypes` 选择接收用量、无 Claude 模型、无请求告警。用量告警和恢复通知可以单独发送到另一个飞书 webhook。旧配置默认接收全部类型。
+
 ### 🔧 变更 — 对外错误信息不再出现 kiro
 
 - 返回给调用方的错误信息（Anthropic / OpenAI 接口，含流式错误事件和 Responses 的 failed 事件）里出现 `kiro`（不区分大小写）时，整条换成按错误类型给出的通用文案（如 `Upstream API request failed.`、`Invalid request.`），原始错误只写日志和请求追踪。不含 kiro 的错误原样返回，状态码不变；Admin API 不受影响。

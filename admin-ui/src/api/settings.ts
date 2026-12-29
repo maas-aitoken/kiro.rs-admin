@@ -156,6 +156,7 @@ export const setCustomHeaders = (headers: CustomHeaderRule[]) =>
 // ============ 监控通知 ============
 
 export type NotifyChannelKind = 'wecom' | 'feishu' | 'dingtalk'
+export type MonitorAlertType = 'usage' | 'noClaude' | 'idle'
 
 export interface MonitorChannel {
   id: string
@@ -165,6 +166,8 @@ export interface MonitorChannel {
   webhookUrlMasked: string
   secretSet: boolean
   enabled: boolean
+  /** 旧版配置未指定时接收全部告警 */
+  alertTypes?: MonitorAlertType[]
 }
 
 export interface QuietPeriod {
@@ -200,6 +203,7 @@ export interface SetMonitorChannel {
   /** 不传 = 沿用原密钥；空串 = 清除 */
   secret?: string
   enabled: boolean
+  alertTypes: MonitorAlertType[]
 }
 
 export interface SetMonitorConfig {

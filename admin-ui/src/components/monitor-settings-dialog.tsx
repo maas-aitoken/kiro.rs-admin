@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { BellRing, Plus, Send, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import {
@@ -13,7 +14,7 @@ import {
 } from '@/components/ui/select'
 import {
   getMonitorConfig, setMonitorConfig, testMonitorNotification,
-  type MonitorConfig, type MonitorTestResult, type NotifyChannelKind,
+  type MonitorAlertType, type MonitorConfig, type MonitorTestResult, type NotifyChannelKind,
   type QuietPeriod, type SetMonitorConfig,
 } from '@/api/settings'
 import { extractErrorMessage } from '@/lib/utils'
@@ -35,6 +36,13 @@ const KIND_URL_HINT: Record<NotifyChannelKind, string> = {
   dingtalk: 'https://oapi.dingtalk.com/robot/send?access_token=…',
 }
 
+const ALERT_OPTIONS = [
+  { type: 'usage', label: '用量（容量）', enabledKey: 'usageAlertEnabled' },
+  { type: 'noClaude', label: '无 Claude 模型', enabledKey: 'noClaudeAlertEnabled' },
+  { type: 'idle', label: '无请求', enabledKey: 'idleAlertEnabled' },
+] as const
+const ALL_ALERT_TYPES = ALERT_OPTIONS.map(({ type }) => type)
+
 const MAX_CHANNELS = 10
 const MAX_QUIET_PERIODS = 10
 const MAX_IDLE_THRESHOLDS = 10
@@ -54,6 +62,7 @@ interface ChannelDraft {
   secretSet: boolean
   clearSecret: boolean
   enabled: boolean
+  alertTypes: MonitorAlertType[]
 }
 
 interface Draft {
@@ -81,6 +90,7 @@ function toDraft(cfg: MonitorConfig): Draft {
       secretSet: c.secretSet,
       clearSecret: false,
       enabled: c.enabled,
+      alertTypes: c.alertTypes ?? ALL_ALERT_TYPES,
     })),
     usageAlertEnabled: cfg.usageAlertEnabled,
     usageThresholdsPercent: cfg.usageThresholdsPercent.join(', '),
@@ -124,6 +134,9 @@ function toRequest(draft: Draft): SetMonitorConfig {
   }
 
   const channels = draft.channels.map((c) => {
+    if (!c.alertTypes.length) {
+      throw new Error(`${c.name.trim() || KIND_LABEL[c.kind]} 渠道至少要选择一种告警`)
+    }
     const webhookUrl = c.webhookUrl.trim()
     if (!c.id && !webhookUrl) {
       throw new Error(`${KIND_LABEL[c.kind]}渠道缺少 webhook 地址`)
@@ -139,6 +152,7 @@ function toRequest(draft: Draft): SetMonitorConfig {
       webhookUrl: webhookUrl || undefined,
       secret: c.clearSecret ? '' : secret || undefined,
       enabled: c.enabled,
+      alertTypes: c.alertTypes,
     }
   })
 
@@ -276,6 +290,9 @@ function MonitorSettingsForm() {
   }
 
   const hasSavedEnabledChannel = data.channels.some((c) => c.enabled)
+  const unassignedAlerts = ALERT_OPTIONS.filter(({ type, enabledKey }) =>
+    draft[enabledKey] && !draft.channels.some((c) => c.enabled && c.alertTypes.includes(type))
+  )
 
   return (
     <>
@@ -287,16 +304,16 @@ function MonitorSettingsForm() {
             checked={draft.enabled}
             onChange={(v) => patch({ enabled: v })}
           />
-          {draft.enabled && draft.channels.every((c) => !c.enabled) && (
+          {draft.enabled && unassignedAlerts.length > 0 && (
             <p className="text-[11px] text-amber-600 dark:text-amber-500">
-              还没有启用的通知渠道，告警不会发出。
+              没有已启用的渠道接收{unassignedAlerts.map(({ label }) => label).join('、')}告警。
             </p>
           )}
         </Section>
 
         <Section
           title="通知渠道"
-          desc="支持企业微信、飞书、钉钉的群机器人。告警会发送到所有已启用的渠道。"
+          desc="每个渠道只接收勾选的告警及其恢复通知。要单独发送用量告警，请在新飞书渠道只勾选「用量（容量）」，并在原渠道取消勾选该项。"
         >
           {draft.channels.length === 0 && (
             <p className="text-[12px] text-muted-foreground">尚未添加渠道。</p>
@@ -329,6 +346,7 @@ function MonitorSettingsForm() {
                       secretSet: false,
                       clearSecret: false,
                       enabled: true,
+                      alertTypes: ALL_ALERT_TYPES,
                     },
                   ],
                 })
@@ -378,7 +396,7 @@ function MonitorSettingsForm() {
 
         <Section
           title="无 Claude 模型告警"
-          desc="发现账号没有 Claude 模型时，通知剩余可用账号数（排除禁用和 no_claude 分组）。可用账号为 0 时告警一次。"
+          desc="账号移入 no_claude 分组时，通知剩余可用账号数，并在有数据时显示已用量、总额度和使用比例。可用账号数不含已禁用和 no_claude 分组的账号，降至 0 时告警一次。"
         >
           <ToggleRow
             label="启用无 Claude 模型告警"
@@ -547,6 +565,25 @@ function ChannelEditor({
             </Button>
           )}
         </div>
+      )}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[12px]" role="group" aria-label="接收告警">
+        <span className="text-muted-foreground">接收告警</span>
+        {ALERT_OPTIONS.map(({ type, label }) => (
+          <label key={type} className="flex cursor-pointer items-center gap-1.5">
+            <Checkbox
+              checked={channel.alertTypes.includes(type)}
+              onCheckedChange={(checked) => onChange({
+                alertTypes: checked
+                  ? [...channel.alertTypes, type]
+                  : channel.alertTypes.filter((t) => t !== type),
+              })}
+            />
+            {label}
+          </label>
+        ))}
+      </div>
+      {!channel.alertTypes.length && (
+        <p className="text-[11px] text-destructive">请至少选择一种告警。</p>
       )}
     </div>
   )

@@ -49,6 +49,15 @@
         "kind": "wecom",
         "name": "运维群",
         "webhookUrl": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=YOUR_KEY",
+        "alertTypes": ["noClaude", "idle"],
+        "enabled": true
+      },
+      {
+        "id": "feishu-usage",
+        "kind": "feishu",
+        "name": "用量告警群",
+        "webhookUrl": "https://open.feishu.cn/open-apis/bot/v2/hook/YOUR_HOOK_ID",
+        "alertTypes": ["usage"],
         "enabled": true
       }
     ],

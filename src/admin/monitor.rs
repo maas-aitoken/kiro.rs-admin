@@ -16,10 +16,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::kiro::token_manager::{ModelListEvent, NO_CLAUDE_GROUP};
-use crate::model::monitor::{MonitorConfig, NotifyChannel, NotifyChannelKind};
+use crate::model::monitor::{MonitorAlertType, MonitorConfig, NotifyChannel, NotifyChannelKind};
 
 /// 单条消息里最多列出的账号数，避免超过机器人的消息长度上限
-const MAX_ACCOUNTS_PER_MESSAGE: usize = 20;
+pub(super) const MAX_ACCOUNTS_PER_MESSAGE: usize = 20;
 /// 单次 webhook 请求超时
 pub const NOTIFY_TIMEOUT_SECS: u64 = 10;
 
@@ -298,14 +298,31 @@ pub async fn send_to_channels(
 
 // ============ 用量告警 ============
 
+/// 用量告警和无 Claude 模型告警共用同一份额度信息。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UsageSummary {
+    pub used: f64,
+    pub limit: f64,
+    pub percentage: f64,
+}
+
+impl UsageSummary {
+    fn formatted(self) -> String {
+        format!(
+            "{} / {}（{:.1}%）",
+            fmt_number(self.used),
+            fmt_number(self.limit),
+            self.percentage
+        )
+    }
+}
+
 /// 一个账号当前的用量采样
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageSample {
     pub id: u64,
     pub email: Option<String>,
-    pub current_usage: f64,
-    pub usage_limit: f64,
-    pub usage_percentage: f64,
+    pub usage: UsageSummary,
     /// 下次重置时间（Unix 秒）
     pub next_reset_at: Option<f64>,
 }
@@ -376,17 +393,17 @@ pub fn usage_notification(
     )];
     for s in samples.iter().take(MAX_ACCOUNTS_PER_MESSAGE) {
         let email = s.email.as_deref().unwrap_or("未知邮箱");
-        let used = fmt_number(s.current_usage);
-        let limit = fmt_number(s.usage_limit);
         let mut line = if recovered {
+            let used = fmt_number(s.usage.used);
+            let limit = fmt_number(s.usage.limit);
             format!(
                 "#{} {email}：总额度 {limit}，已用 {used}（{:.1}%），剩余可用 {}",
                 s.id,
-                s.usage_percentage,
-                fmt_number(s.usage_limit - s.current_usage)
+                s.usage.percentage,
+                fmt_number(s.usage.limit - s.usage.used)
             )
         } else {
-            format!("#{} {email}：{used} / {limit}（{:.1}%）", s.id, s.usage_percentage)
+            format!("#{} {email}：{}", s.id, s.usage.formatted())
         };
         if let Some(reset) = s
             .next_reset_at
@@ -432,35 +449,29 @@ fn fmt_number(v: f64) -> String {
 pub struct NoClaudeSample {
     pub id: u64,
     pub email: Option<String>,
-    pub model_count: usize,
-    pub sample_model_ids: Vec<String>,
+    pub usage: Option<UsageSummary>,
 }
 
 pub fn no_claude_notification(samples: &[NoClaudeSample], available: usize) -> Notification {
-    let count = format!("当前 Claude 可用账号：{available} 个（已排除禁用和 no_claude 分组）");
+    let count = format!("当前 Claude 可用账号：{available} 个。");
     if samples.is_empty() {
         return Notification::new("kiro.rs Claude 可用账号为 0", vec![count]);
     }
-    let mut lines = vec![format!(
-        "以下 {} 个账号拉取到的模型列表中没有 Claude 模型，已自动移到 {} 分组，不再承接 Claude 请求：",
-        samples.len(),
-        NO_CLAUDE_GROUP
-    )];
+    let mut lines = vec![
+        count,
+        format!(
+            "以下 {} 个账号已自动移到 {NO_CLAUDE_GROUP} 分组：",
+            samples.len()
+        ),
+    ];
     for s in samples.iter().take(MAX_ACCOUNTS_PER_MESSAGE) {
-        let mut line = format!(
-            "#{} {}：共 {} 个模型",
-            s.id,
-            s.email.as_deref().unwrap_or("未知邮箱"),
-            s.model_count
-        );
-        if !s.sample_model_ids.is_empty() {
-            line.push_str(&format!("（{}", s.sample_model_ids.join(", ")));
-            if s.model_count > s.sample_model_ids.len() {
-                line.push_str(" 等");
-            }
-            line.push('）');
-        }
-        lines.push(line);
+        let email = s.email.as_deref().unwrap_or("未知邮箱");
+        let usage = s
+            .usage
+            .filter(|u| u.limit > 0.0)
+            .map(UsageSummary::formatted)
+            .unwrap_or_else(|| "用量暂不可用".into());
+        lines.push(format!("#{} {email}：{usage}。", s.id));
     }
     if samples.len() > MAX_ACCOUNTS_PER_MESSAGE {
         lines.push(format!(
@@ -468,7 +479,6 @@ pub fn no_claude_notification(samples: &[NoClaudeSample], available: usize) -> N
             samples.len() - MAX_ACCOUNTS_PER_MESSAGE
         ));
     }
-    lines.insert(0, count);
     Notification::new("kiro.rs 账号无 Claude 模型", lines)
 }
 
@@ -553,6 +563,12 @@ impl Monitor {
         *self.config.lock() = config;
     }
 
+    pub fn channels_for(&self, alert_type: MonitorAlertType) -> Vec<NotifyChannel> {
+        self.config
+            .lock()
+            .channels_for(alert_type, chrono::Local::now().time())
+    }
+
     /// 只清理已删除的账号。缺失采样和发送失败均保留原来的告警档位。
     pub fn usage_alerts_due(
         &self,
@@ -580,7 +596,7 @@ impl Monitor {
             let next_level = thresholds
                 .iter()
                 .copied()
-                .filter(|t| *t <= sample.usage_percentage)
+                .filter(|t| *t <= sample.usage.percentage)
                 .max_by(f64::total_cmp);
             if previous == next_level {
                 continue;
@@ -638,7 +654,7 @@ impl Monitor {
         &self,
         events: &[ModelListEvent],
         existing_ids: &HashSet<u64>,
-    ) -> Vec<ModelListEvent> {
+    ) -> Vec<u64> {
         let mut latest: HashMap<u64, &ModelListEvent> = HashMap::new();
         for e in events {
             latest.insert(e.credential_id, e);
@@ -649,16 +665,16 @@ impl Monitor {
             existing_ids.contains(id) && !latest.get(id).is_some_and(|e| e.has_claude)
         });
         let changed = marks.no_claude.len() != before;
-        let mut due: Vec<ModelListEvent> = latest
+        let mut due: Vec<u64> = latest
             .into_values()
             .filter(|e| {
                 !e.has_claude
                     && existing_ids.contains(&e.credential_id)
                     && !marks.no_claude.contains_key(&e.credential_id)
             })
-            .cloned()
+            .map(|e| e.credential_id)
             .collect();
-        due.sort_by_key(|e| e.credential_id);
+        due.sort_unstable();
         if changed {
             self.save_marks(&marks);
         }
@@ -759,6 +775,7 @@ mod tests {
             webhook_url: url.into(),
             secret: secret.map(str::to_string),
             enabled: true,
+            alert_types: MonitorAlertType::all(),
         }
     }
 
@@ -770,9 +787,11 @@ mod tests {
         UsageSample {
             id,
             email: Some(format!("u{}@example.com", id)),
-            current_usage: pct,
-            usage_limit: 100.0,
-            usage_percentage: pct,
+            usage: UsageSummary {
+                used: pct,
+                limit: 100.0,
+                percentage: pct,
+            },
             next_reset_at: None,
         }
     }
@@ -886,19 +905,20 @@ mod tests {
 
         let no_claude = no_claude_notification(
             &[NoClaudeSample {
-                id: 1,
-                email: Some("u1@example.com".into()),
-                model_count: 2,
-                sample_model_ids: vec!["glm-5".into(), "gpt-5.6-sol".into()],
+                id: 35,
+                email: Some("u35@example.com".into()),
+                usage: Some(UsageSummary {
+                    used: 908.88,
+                    limit: 1000.0,
+                    percentage: 90.888,
+                }),
             }],
             2,
         );
         let (_, no_claude_body) = build_request(&c, &no_claude, 1);
-        assert!(
-            no_claude_body["content"]["text"]
-                .as_str()
-                .unwrap()
-                .contains("监控名称：值班群")
+        assert_eq!(
+            no_claude_body["content"]["text"],
+            "kiro.rs 账号无 Claude 模型\n监控名称：值班群\n当前 Claude 可用账号：2 个。\n以下 1 个账号已自动移到 no_claude 分组：\n#35 u35@example.com：908.88 / 1000（90.9%）。"
         );
 
         let alert = idle_notification(
@@ -946,8 +966,8 @@ mod tests {
     #[test]
     fn usage_recovery_shows_current_balance_per_account() {
         let mut partial = sample(1, 12.5);
-        partial.usage_limit = 250.0;
-        partial.current_usage = 31.25;
+        partial.usage.limit = 250.0;
+        partial.usage.used = 31.25;
         let note = usage_notification(&[partial, sample(2, 0.0)], 80.0, true);
         assert_eq!(note.lines[1], "#1 u1@example.com：总额度 250，已用 31.25（12.5%），剩余可用 218.75");
         assert_eq!(note.lines[2], "#2 u2@example.com：总额度 100，已用 0（0.0%），剩余可用 100");
@@ -1093,12 +1113,6 @@ mod tests {
         ModelListEvent {
             credential_id: id,
             has_claude,
-            model_count: 2,
-            sample_model_ids: if has_claude {
-                vec!["claude-sonnet-4.5".into(), "glm-5".into()]
-            } else {
-                vec!["glm-5".into(), "gpt-5.6-sol".into()]
-            },
         }
     }
 
@@ -1108,10 +1122,7 @@ mod tests {
         let ids: HashSet<u64> = [1, 2].into();
 
         let due = m.no_claude_alerts_due(&[model_event(1, false), model_event(2, true)], &ids);
-        assert_eq!(
-            due.iter().map(|e| e.credential_id).collect::<Vec<_>>(),
-            vec![1]
-        );
+        assert_eq!(due, vec![1]);
 
         // 未标记（发送失败 / 免打扰）时下一次刷新仍然到期
         assert_eq!(
@@ -1228,23 +1239,32 @@ mod tests {
     }
 
     #[test]
-    fn no_claude_notification_lists_models() {
-        let n = no_claude_notification(
-            &[NoClaudeSample {
-                id: 3,
-                email: Some("a@example.com".into()),
-                model_count: 12,
-                sample_model_ids: vec!["glm-5".into(), "gpt-5.6-sol".into()],
-            }],
-            2,
-        );
-        assert!(n.title.contains("kiro.rs"));
-        assert!(n.lines[0].contains("2 个"));
-        assert!(n.lines[1].contains("1 个账号") && n.lines[1].contains(NO_CLAUDE_GROUP));
-        assert_eq!(
-            n.lines[2],
-            "#3 a@example.com：共 12 个模型（glm-5, gpt-5.6-sol 等）"
-        );
+    fn no_claude_notification_keeps_accounts_without_usage_and_caps_list() {
+        let mut samples: Vec<_> = (1..=25)
+            .map(|id| NoClaudeSample {
+                id,
+                email: None,
+                usage: None,
+            })
+            .collect();
+        samples[1].usage = Some(UsageSummary {
+            used: 0.0,
+            limit: 0.0,
+            percentage: 0.0,
+        });
+        samples[2].usage = Some(sample(3, 101.26).usage);
+        let n = no_claude_notification(&samples, 0);
+        assert_eq!(n.lines[0], "当前 Claude 可用账号：0 个。");
+        assert!(n.lines[1].contains("25 个账号"));
+        assert_eq!(n.lines[2], "#1 未知邮箱：用量暂不可用。");
+        assert_eq!(n.lines[3], "#2 未知邮箱：用量暂不可用。");
+        assert_eq!(n.lines[4], "#3 未知邮箱：101.26 / 100（101.3%）。");
+        assert_eq!(n.lines.len(), 2 + MAX_ACCOUNTS_PER_MESSAGE + 1);
+        assert!(n.lines.last().unwrap().contains("其余 5 个"));
+
+        let zero = no_claude_notification(&[], 0);
+        assert_eq!(zero.title, "kiro.rs Claude 可用账号为 0");
+        assert_eq!(zero.lines, ["当前 Claude 可用账号：0 个。"]);
     }
 
     #[test]

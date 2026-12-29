@@ -37,6 +37,21 @@ impl NotifyChannelKind {
     }
 }
 
+/// 同一类型的告警和恢复通知使用相同的渠道。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MonitorAlertType {
+    Usage,
+    NoClaude,
+    Idle,
+}
+
+impl MonitorAlertType {
+    pub fn all() -> Vec<Self> {
+        vec![Self::Usage, Self::NoClaude, Self::Idle]
+    }
+}
+
 /// 一个通知渠道（一个群机器人）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +69,9 @@ pub struct NotifyChannel {
     pub secret: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// 旧版配置未指定时继续接收全部告警
+    #[serde(default = "MonitorAlertType::all")]
+    pub alert_types: Vec<MonitorAlertType>,
 }
 
 /// 免打扰时段（服务器本地时区，`HH:MM`）。`start > end` 表示跨零点。
@@ -158,6 +176,32 @@ impl Default for MonitorConfig {
 }
 
 impl MonitorConfig {
+    pub fn alert_active_at(&self, alert_type: MonitorAlertType, time: NaiveTime) -> bool {
+        self.enabled
+            && match alert_type {
+                MonitorAlertType::Usage => self.usage_alert_enabled,
+                MonitorAlertType::NoClaude => self.no_claude_alert_enabled,
+                MonitorAlertType::Idle => self.idle_alert_enabled,
+            }
+            && !self.is_quiet_at(time)
+    }
+
+    /// 只投递到显式接收该类型的启用渠道，无匹配时不回退到其它机器人。
+    pub fn channels_for(
+        &self,
+        alert_type: MonitorAlertType,
+        time: NaiveTime,
+    ) -> Vec<NotifyChannel> {
+        if !self.alert_active_at(alert_type, time) {
+            return Vec::new();
+        }
+        self.channels
+            .iter()
+            .filter(|c| c.enabled && c.alert_types.contains(&alert_type))
+            .cloned()
+            .collect()
+    }
+
     /// 给定本地时刻是否处于免打扰时段
     pub fn is_quiet_at(&self, t: NaiveTime) -> bool {
         self.quiet_periods.iter().any(|p| p.contains(t))
@@ -223,6 +267,11 @@ impl MonitorConfig {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
             let label = c.kind.label();
+            c.alert_types.sort_unstable();
+            c.alert_types.dedup();
+            if c.alert_types.is_empty() {
+                return Err(format!("{} 渠道至少要选择一种告警", label));
+            }
             if !c.webhook_url.starts_with("https://") || c.webhook_url.len() <= "https://".len() {
                 return Err(format!("{} 渠道的 webhook 地址必须以 https:// 开头", label));
             }
@@ -262,6 +311,38 @@ mod tests {
         assert_eq!(cfg.idle_thresholds_minutes, vec![10, 30]);
         assert!(cfg.quiet_periods.is_empty());
         assert!(!cfg.is_quiet_at(t("03:00")));
+    }
+
+    #[test]
+    fn channel_subscriptions_split_usage_without_fallback() {
+        use MonitorAlertType::*;
+        let mut cfg: MonitorConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "channels": [
+                {"id": "ops", "kind": "feishu", "webhookUrl": "https://example.com/ops"},
+                {"id": "quota", "kind": "feishu", "webhookUrl": "https://example.com/quota",
+                 "alertTypes": ["usage", "usage"]}
+            ]
+        }))
+        .unwrap();
+        // 旧配置默认保留所有类型。
+        assert_eq!(cfg.channels[0].alert_types, MonitorAlertType::all());
+        cfg.channels[0].alert_types = vec![NoClaude, Idle];
+        cfg.normalize_and_validate().unwrap();
+        assert_eq!(cfg.channels[1].alert_types, [Usage]);
+        let now = t("10:00");
+        assert_eq!(cfg.channels_for(Usage, now), cfg.channels[1..]);
+        assert_eq!(cfg.channels_for(NoClaude, now), cfg.channels[..1]);
+        assert_eq!(cfg.channels_for(Idle, now), cfg.channels[..1]);
+
+        cfg.channels[1].enabled = false;
+        assert!(cfg.channels_for(Usage, now).is_empty());
+        cfg.no_claude_alert_enabled = false;
+        assert!(cfg.channels_for(NoClaude, now).is_empty());
+        cfg.quiet_periods = vec![period("09:00", "11:00")];
+        assert!(cfg.channels_for(Idle, now).is_empty());
+        cfg.channels[0].alert_types.clear();
+        assert!(cfg.normalize_and_validate().is_err());
     }
 
     #[test]
@@ -348,6 +429,7 @@ mod tests {
                 webhook_url: "http://example.com/hook".into(),
                 secret: None,
                 enabled: true,
+                alert_types: MonitorAlertType::all(),
             }],
             ..Default::default()
         };
@@ -364,6 +446,7 @@ mod tests {
                 webhook_url: " https://oapi.dingtalk.com/robot/send?access_token=x ".into(),
                 secret: Some("  ".into()),
                 enabled: true,
+                alert_types: MonitorAlertType::all(),
             }],
             ..Default::default()
         };

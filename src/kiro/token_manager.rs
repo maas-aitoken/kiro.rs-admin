@@ -1576,18 +1576,12 @@ pub const NO_CLAUDE_GROUP: &str = "no_claude";
 
 /// 模型列表事件队列容量。管理后台未启用时没有消费者，满了直接丢弃。
 const MODEL_LIST_EVENT_CAPACITY: usize = 1024;
-/// 事件里最多携带的模型 ID 数
-const MODEL_LIST_EVENT_MAX_IDS: usize = 10;
 
 /// 一次成功拉取模型列表的结果摘要，供监控通知使用
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelListEvent {
     pub credential_id: u64,
     pub has_claude: bool,
-    /// 模型总数
-    pub model_count: usize,
-    /// 排序后的前若干个模型 ID
-    pub sample_model_ids: Vec<String>,
 }
 
 /// 逐凭据模型列表缓存。
@@ -2623,14 +2617,9 @@ impl MultiTokenManager {
             return;
         }
         let has_claude = models.iter().any(|m| is_claude_model(m));
-        let mut sample_model_ids: Vec<String> = models.iter().cloned().collect();
-        sample_model_ids.sort_unstable();
-        sample_model_ids.truncate(MODEL_LIST_EVENT_MAX_IDS);
         let event = ModelListEvent {
             credential_id: id,
             has_claude,
-            model_count: models.len(),
-            sample_model_ids,
         };
         self.model_cache.lock().insert(id, models);
         if has_claude {
@@ -9736,12 +9725,10 @@ mod tests {
         let first = rx.try_recv().unwrap();
         assert_eq!(first.credential_id, 1);
         assert!(first.has_claude);
-        assert_eq!(first.model_count, 2);
 
         let second = rx.try_recv().unwrap();
         assert_eq!(second.credential_id, 2);
         assert!(!second.has_claude);
-        assert_eq!(second.sample_model_ids, vec!["glm-5", "gpt-5.6-sol"]);
 
         assert!(rx.try_recv().is_err());
     }

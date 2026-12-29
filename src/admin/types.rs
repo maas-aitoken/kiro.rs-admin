@@ -961,6 +961,7 @@ pub struct MonitorChannelResponse {
     pub webhook_url_masked: String,
     pub secret_set: bool,
     pub enabled: bool,
+    pub alert_types: Vec<crate::model::monitor::MonitorAlertType>,
 }
 
 /// 监控通知配置响应
@@ -1001,6 +1002,9 @@ pub struct SetMonitorChannelRequest {
     pub secret: Option<String>,
     #[serde(default = "default_monitor_channel_enabled")]
     pub enabled: bool,
+    /// 旧版客户端未传此字段时保留已保存的选择，新渠道默认接收全部。
+    #[serde(default)]
+    pub alert_types: Option<Vec<crate::model::monitor::MonitorAlertType>>,
 }
 
 fn default_monitor_channel_enabled() -> bool {

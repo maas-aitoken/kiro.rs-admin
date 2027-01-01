@@ -482,7 +482,7 @@ pub struct Config {
 
     /// 月度额度重置后是否自动恢复因额度耗尽（`QuotaExceeded`）而禁用的凭据（默认 false）。
     ///
-    /// 开启后：后台余额刷新任务会在凭据自身的 `nextResetAt` 到期后复查一次余额，
+    /// 开启后，后台在北京时间每月 1 日 08:00 复查余额，
     /// 确认订阅额度恢复为正数才重新启用；手动禁用、Token 失效等其它原因禁用的凭据不受影响。
     #[serde(default)]
     pub quota_reset_recovery_enabled: bool,

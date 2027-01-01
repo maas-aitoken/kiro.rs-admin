@@ -717,7 +717,7 @@ function KeySettingsMenu({
 /**
  * 「月度额度恢复」开关（默认关闭）。
  *
- * 开启后，后台余额刷新任务会在 QuotaExceeded 凭据到达重置时间后复查余额，
+ * 开启后，后台在北京时间每月 1 日 08:00 复查 QuotaExceeded 凭据的余额，
  * 确认额度恢复才重新启用。放在下拉菜单内，菜单打开时才请求配置。
  */
 function QuotaResetRecoveryItems() {
@@ -743,7 +743,7 @@ function QuotaResetRecoveryItems() {
             </div>
             <div className="text-muted-foreground leading-snug">
               {enabled
-                ? '因额度用尽被禁用的凭据，到达重置时间且确认余额恢复后自动启用'
+                ? '北京时间每月 1 日 08:00 复查因额度用尽停用的账号，剩余额度大于 0 时自动启用'
                 : '因额度用尽被禁用的凭据，额度重置后仍需手动启用'}
             </div>
           </div>

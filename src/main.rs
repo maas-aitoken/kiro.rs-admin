@@ -220,7 +220,9 @@ async fn main() {
         on_off(config.reject_image_count_exceeded)
     );
     if config.quota_reset_recovery_enabled {
-        tracing::info!("月度额度自动恢复: 开启（QuotaExceeded 凭据到达重置时间且余额恢复后自动启用）");
+        tracing::info!(
+            "月度额度自动恢复: 开启（北京时间每月 1 日 08:00 复查，余额恢复后自动启用）"
+        );
     }
 
     // 创建 MultiTokenManager 和 KiroProvider
@@ -440,6 +442,7 @@ async fn main() {
             admin_state
                 .service
                 .start_balance_refresher(balance_refresh_interval);
+            admin_state.service.start_quota_reset_recovery();
 
             // 启动无请求监控（监控通知关闭时只是空转）
             admin_state.service.start_idle_monitor();

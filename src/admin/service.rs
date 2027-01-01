@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, Months, Timelike, Utc};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -1109,52 +1109,40 @@ impl AdminService {
         })
     }
 
-    /// 批量刷新所有非禁用凭据的余额（用于后台调度）
-    ///
-    /// 串行执行以避免对上游产生瞬时高并发，每次成功的查询都会更新内存缓存
-    /// 与磁盘缓存。失败的条目不会清空旧缓存，调用方可在下次轮询时重试。
-    ///
-    /// 开启「月度额度自动恢复」时，还会复查重置时间已到的 `QuotaExceeded` 凭据，
-    /// 确认订阅额度恢复后重新启用。其它原因禁用的凭据始终跳过。
+    /// 日常刷新只查询启用的账号，月度复查由独立的定时任务触发。
     pub async fn refresh_all_balances(&self) -> (usize, usize) {
-        let snapshot = self.token_manager.snapshot();
-        let now_ts = Utc::now().timestamp() as f64;
-        // 需要做恢复探测的 QuotaExceeded 凭据。按凭据自己缓存的 nextResetAt 判断，
-        // 不会因为一个账号到期就把所有禁用账号都查一遍。
-        let quota_recovery_probes: HashSet<u64> =
-            if self.token_manager.quota_reset_recovery_enabled() {
-                let cache = self.balance_cache.lock();
-                snapshot
-                    .entries
-                    .iter()
-                    .filter(|entry| {
-                        entry.disabled
-                            && entry.disabled_reason.as_deref() == Some("QuotaExceeded")
-                            && quota_recovery_probe_is_due(&cache, entry.id, now_ts)
-                    })
-                    .map(|entry| entry.id)
-                    .collect()
-            } else {
-                HashSet::new()
-            };
-        let mut success = 0_usize;
-        let mut failure = 0_usize;
+        let ids = self
+            .token_manager
+            .snapshot()
+            .entries
+            .into_iter()
+            .filter(|e| !e.disabled)
+            .map(|e| e.id)
+            .collect();
+        let (ok, failed) = self.refresh_balances(ids, false).await;
+        (ok, failed.len())
+    }
 
-        for entry in snapshot.entries.into_iter() {
-            let quota_recovery_probe = quota_recovery_probes.contains(&entry.id);
-            if entry.disabled && !quota_recovery_probe {
-                continue;
+    /// 串行查询并持久化余额。查询失败时保留原缓存，返回失败的账号供重试。
+    async fn refresh_balances(&self, ids: Vec<u64>, recover_quota: bool) -> (usize, HashSet<u64>) {
+        let mut success = 0;
+        let mut failed = HashSet::new();
+        for id in ids {
+            if recover_quota && !self.token_manager.quota_reset_recovery_enabled() {
+                break;
             }
-            match self.fetch_balance(entry.id).await {
+            match self.fetch_balance(id).await {
                 Ok(balance) => {
                     // 只认订阅额度在新计费周期恢复为正数。超额开关即使仍开着，
                     // 也不能证明超额额度没用完。
                     let remaining = balance.remaining;
-                    let quota_recovered = quota_recovery_probe && remaining > 0.0;
+                    let quota_recovered = recover_quota
+                        && remaining > 0.0
+                        && self.token_manager.quota_reset_recovery_enabled();
                     {
                         let mut cache = self.balance_cache.lock();
                         cache.insert(
-                            entry.id,
+                            id,
                             CachedBalance {
                                 cached_at: Utc::now().timestamp() as f64,
                                 data: balance,
@@ -1162,28 +1150,26 @@ impl AdminService {
                         );
                     }
                     if quota_recovered {
-                        match self.token_manager.recover_quota_exceeded(entry.id) {
+                        match self.token_manager.recover_quota_exceeded(id) {
                             Ok(true) => tracing::info!(
                                 "上游计费周期已重置，凭据 #{} 剩余额度 {:.2}，已自动恢复可用",
-                                entry.id,
+                                id,
                                 remaining
                             ),
                             Ok(false) => tracing::debug!(
                                 "额度恢复探测期间凭据 #{} 状态已变化，跳过自动恢复",
-                                entry.id
+                                id
                             ),
-                            Err(e) => tracing::warn!(
-                                "凭据 #{} 余额已恢复，但自动恢复失败: {}",
-                                entry.id,
-                                e
-                            ),
+                            Err(e) => {
+                                tracing::warn!("凭据 #{} 余额已恢复，但自动恢复失败: {}", id, e)
+                            }
                         }
                     }
                     success += 1;
                 }
                 Err(e) => {
-                    tracing::warn!("后台刷新凭据 #{} 余额失败: {}", entry.id, e);
-                    failure += 1;
+                    tracing::warn!("后台刷新凭据 #{} 余额失败: {}", id, e);
+                    failed.insert(id);
                 }
             }
             // 节流，避免上游限流
@@ -1193,7 +1179,70 @@ impl AdminService {
         if success > 0 {
             self.save_balance_cache();
         }
-        (success, failure)
+        (success, failed)
+    }
+
+    /// 北京时间每月 1 日 08:00 复查，不受普通余额刷新间隔或单轮耗时影响。
+    pub fn start_quota_reset_recovery(self: &Arc<Self>) {
+        const RETRY_INTERVAL: Duration = Duration::minutes(5);
+        let svc = Arc::clone(self);
+        tokio::spawn(async move {
+            let started = Utc::now();
+            let mut reset_at = quota_month_start(started);
+            loop {
+                let now = Utc::now();
+                if now < reset_at {
+                    // 定期重新计算等待时间，避免系统校时后仍按旧时间触发。
+                    let wait = (reset_at - now).min(Duration::hours(1));
+                    tokio::time::sleep(wait.to_std().unwrap()).await;
+                    continue;
+                }
+                reset_at = quota_month_start(now);
+                let next_reset = reset_at + Months::new(1);
+                // 重启时仅补查有上个周期记录的账号。正常到点时也包括无缓存账号。
+                let catch_up = started >= reset_at + Duration::minutes(1);
+                let mut ids = svc.quota_recovery_ids(reset_at, catch_up);
+                while !ids.is_empty() {
+                    let (ok, failed) = svc.refresh_balances(ids, true).await;
+                    tracing::info!("月度额度复查完成：成功 {}，失败 {}", ok, failed.len());
+                    if failed.is_empty() || Utc::now() + RETRY_INTERVAL >= next_reset {
+                        break;
+                    }
+                    tokio::time::sleep(RETRY_INTERVAL.to_std().unwrap()).await;
+                    // 只重试查询失败且仍因额度耗尽禁用的账号。
+                    ids = svc.quota_recovery_ids(reset_at, catch_up);
+                    ids.retain(|id| failed.contains(id));
+                }
+                reset_at = next_reset;
+            }
+        });
+    }
+
+    fn quota_recovery_ids(&self, reset_at: DateTime<Utc>, catch_up: bool) -> Vec<u64> {
+        if !self.token_manager.quota_reset_recovery_enabled() {
+            return Vec::new();
+        }
+        let snapshot = self.token_manager.snapshot();
+        let cache = self.balance_cache.lock();
+        snapshot
+            .entries
+            .iter()
+            .filter(|e| e.disabled && e.disabled_reason.as_deref() == Some("QuotaExceeded"))
+            .filter(|e| {
+                let cached_at = cache.get(&e.id).map(|b| b.cached_at as i64);
+                let last_used = e
+                    .last_used_at
+                    .as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.timestamp());
+                // 本周期已查过余额或仍有调用记录的账号，不重复探测。
+                match cached_at.max(last_used) {
+                    Some(ts) => ts < reset_at.timestamp(),
+                    None => !catch_up,
+                }
+            })
+            .map(|e| e.id)
+            .collect()
     }
 
     /// 启动余额后台刷新调度器
@@ -1435,15 +1484,15 @@ impl AdminService {
             let cache = self.balance_cache.lock();
             snapshot
                 .entries
-                .iter()
+                .into_iter()
                 .filter(|e| !e.disabled)
                 .filter_map(|e| {
                     let cached = cache.get(&e.id)?;
                     Some(UsageSample {
                         id: e.id,
-                        email: e.email.clone(),
+                        email: e.email,
+                        created_at: e.created_at,
                         usage: cached.monitor_usage(now_ts)?,
-                        next_reset_at: cached.data.next_reset_at,
                     })
                 })
                 .collect()
@@ -1579,20 +1628,22 @@ impl AdminService {
 
         let available = snapshot.claude_available_count();
         // 在等待期间删除或已恢复 Claude 的账号不再通知。
-        let mut emails: HashMap<_, _> = snapshot
+        let mut accounts: HashMap<_, _> = snapshot
             .entries
             .into_iter()
             .filter(|e| e.has_claude_models != Some(true))
-            .map(|e| (e.id, e.email))
+            .map(|e| (e.id, (e.email, e.created_at)))
             .collect();
         let now_ts = Utc::now().timestamp();
         let cache = self.balance_cache.lock();
         let samples = ids
             .iter()
             .filter_map(|&id| {
+                let (email, created_at) = accounts.remove(&id)?;
                 Some(NoClaudeSample {
                     id,
-                    email: emails.remove(&id)?,
+                    email,
+                    created_at,
                     usage: cache.get(&id).and_then(|b| b.monitor_usage(now_ts)),
                 })
             })
@@ -3348,7 +3399,7 @@ impl AdminService {
             .filter_map(|(k, v)| {
                 let id = k.parse::<u64>().ok()?;
                 // 新鲜度由各读取方按 TTL 判断。这里保留过期条目，服务重启后才能
-                // 继续用 nextResetAt 判断 QuotaExceeded 凭据何时复查。
+                // 根据上次查余额的时间判断是否错过月度复查。
                 Some((id, v))
             })
             .collect()
@@ -4650,23 +4701,14 @@ impl AdminService {
     }
 }
 
-/// 判断某个 QuotaExceeded 凭据现在是否该做一次额度恢复探测。
-///
-/// `nextResetAt` 是上游 Usage Limits 响应的 Unix 秒时间戳。凭据有缓存的重置时间时，
-/// 到期后才探测，避免对已禁用账号持续查询上游；没有缓存的重置时间时直接探测，
-/// 查询成功后缓存里就有了它自己的重置时间。
-fn quota_recovery_probe_is_due(
-    cache: &HashMap<u64, CachedBalance>,
-    credential_id: u64,
-    now_ts: f64,
-) -> bool {
-    match cache
-        .get(&credential_id)
-        .and_then(|cached| cached.data.next_reset_at)
-    {
-        Some(reset_at) => reset_at <= now_ts,
-        None => true,
-    }
+/// 北京时间每月 1 日 08:00 正好是 UTC 当月 1 日 00:00，与服务器时区无关。
+fn quota_month_start(now: DateTime<Utc>) -> DateTime<Utc> {
+    now.date_naive()
+        .with_day(1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
 }
 
 fn classify_rate_limit(error: &anyhow::Error) -> Option<AdminServiceError> {
@@ -4704,6 +4746,7 @@ mod tests {
         let credential = KiroCredentials {
             id: Some(1),
             email: Some("a@example.com".into()),
+            created_at: Some("2026-12-23T06:35:42Z".into()),
             kiro_api_key: Some("ksk_test_1".into()),
             ..Default::default()
         };
@@ -4765,7 +4808,10 @@ mod tests {
             .no_claude_samples(&[1], svc.token_manager.snapshot())
             .await;
         let n = monitor::no_claude_notification(&samples, available);
-        assert_eq!(n.lines[2], "#1 a@example.com：908.88 / 1000（90.9%）。");
+        assert_eq!(
+            n.lines[2],
+            "#1 a@example.com：908.88 / 1000（90.9%），创建时间：2026-12-23 14:35。"
+        );
 
         svc.token_manager.set_disabled(1, true).unwrap();
         svc.balance_cache.lock().insert(1, cached_balance(None));
@@ -4795,35 +4841,79 @@ mod tests {
         }
     }
 
-    #[test]
-    fn quota_recovery_probe_waits_for_upstream_reset_time() {
-        let cache = HashMap::from([(1, cached_balance(Some(100.0)))]);
-
-        assert!(!quota_recovery_probe_is_due(&cache, 1, 99.0));
-        assert!(quota_recovery_probe_is_due(&cache, 1, 100.0));
-        assert!(quota_recovery_probe_is_due(&cache, 1, 101.0));
+    fn utc(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().to_utc()
     }
 
     #[test]
-    fn quota_recovery_probe_uses_own_reset_time() {
-        let cache = HashMap::from([
-            (1, cached_balance(Some(200.0))),
-            (2, cached_balance(Some(100.0))),
-        ]);
-
-        // 凭据 2 到期不会带着凭据 1 一起探测
-        assert!(!quota_recovery_probe_is_due(&cache, 1, 150.0));
-        assert!(quota_recovery_probe_is_due(&cache, 2, 150.0));
+    fn quota_month_changes_at_eight_in_beijing() {
+        for (before, at) in [
+            ("2027-01-01T07:59:59+08:00", "2027-01-01T08:00:00+08:00"),
+            ("2028-03-01T07:59:59+08:00", "2028-03-01T08:00:00+08:00"),
+        ] {
+            let reset = utc(at);
+            assert_eq!(quota_month_start(utc(before)) + Months::new(1), reset);
+            assert_eq!(quota_month_start(reset), reset);
+            assert_eq!(quota_month_start(reset + Duration::days(15)), reset);
+        }
     }
 
-    #[test]
-    fn quota_recovery_probe_runs_when_reset_time_is_unknown() {
-        let cache = HashMap::from([(1, cached_balance(None))]);
+    #[tokio::test]
+    async fn monthly_recovery_only_probes_quota_disabled_accounts_when_enabled() {
+        let svc = monitor_service(Config::default());
+        let reset = utc("2027-02-01T08:00:00+08:00");
+        svc.token_manager.disable_quota_exceeded(1).unwrap();
+        assert!(svc.quota_recovery_ids(reset, false).is_empty());
 
-        // 缓存里没有重置时间
-        assert!(quota_recovery_probe_is_due(&cache, 1, 150.0));
-        // 完全没有缓存
-        assert!(quota_recovery_probe_is_due(&cache, 2, 150.0));
+        svc.token_manager
+            .set_quota_reset_recovery_enabled(true)
+            .unwrap();
+        // 没有余额缓存也应按时复查，普通刷新则始终跳过禁用账号。
+        assert_eq!(svc.quota_recovery_ids(reset, false), [1]);
+        assert_eq!(svc.refresh_all_balances().await, (0, 0));
+        svc.token_manager.set_disabled(1, true).unwrap();
+        assert!(svc.quota_recovery_ids(reset, false).is_empty());
+        svc.token_manager.set_disabled(1, false).unwrap();
+        assert!(svc.quota_recovery_ids(reset, false).is_empty());
+    }
+
+    #[tokio::test]
+    async fn monthly_recovery_ignores_upstream_reset_and_catches_up_once() {
+        let mut config = Config::default();
+        config.quota_reset_recovery_enabled = true;
+        let svc = monitor_service(config);
+        svc.token_manager.disable_quota_exceeded(1).unwrap();
+        let reset = utc("2027-02-01T08:00:00+08:00");
+        // 重启时没有旧记录，不能推断本月已错过复查。
+        assert!(svc.quota_recovery_ids(reset, true).is_empty());
+
+        let mut cached = cached_balance(Some((reset + Months::new(1)).timestamp() as f64));
+        cached.cached_at = (reset - Duration::seconds(1)).timestamp() as f64;
+        svc.balance_cache.lock().insert(1, cached.clone());
+        let before = quota_month_start(reset - Duration::seconds(1));
+        assert!(svc.quota_recovery_ids(before, true).is_empty());
+        assert_eq!(svc.quota_recovery_ids(reset, false), [1]);
+        assert_eq!(svc.quota_recovery_ids(reset, true), [1]);
+
+        cached.cached_at = reset.timestamp() as f64;
+        cached.data.next_reset_at = Some(1.0);
+        svc.balance_cache.lock().insert(1, cached);
+        assert!(svc.quota_recovery_ids(reset, true).is_empty());
+        assert!(svc.quota_recovery_ids(reset, false).is_empty());
+        assert_eq!(svc.quota_recovery_ids(reset + Months::new(1), true), [1]);
+    }
+
+    #[tokio::test]
+    async fn monthly_recovery_skips_accounts_exhausted_since_reset() {
+        let mut config = Config::default();
+        config.quota_reset_recovery_enabled = true;
+        let svc = monitor_service(config);
+        svc.balance_cache.lock().insert(1, cached_balance(None));
+        let reset = quota_month_start(Utc::now());
+        svc.token_manager.report_quota_exhausted(1);
+        // 旧余额缓存不能覆盖本周期刚发生的额度用尽记录。
+        assert!(svc.quota_recovery_ids(reset, true).is_empty());
+        assert!(svc.quota_recovery_ids(reset, false).is_empty());
     }
 
     #[test]

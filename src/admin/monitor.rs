@@ -322,9 +322,8 @@ impl UsageSummary {
 pub struct UsageSample {
     pub id: u64,
     pub email: Option<String>,
+    pub created_at: Option<String>,
     pub usage: UsageSummary,
-    /// 下次重置时间（Unix 秒）
-    pub next_reset_at: Option<f64>,
 }
 
 /// 已告警标记（持久化，重启后不重复通知）
@@ -392,29 +391,23 @@ pub fn usage_notification(
         fmt_number(threshold)
     )];
     for s in samples.iter().take(MAX_ACCOUNTS_PER_MESSAGE) {
-        let email = s.email.as_deref().unwrap_or("未知邮箱");
-        let mut line = if recovered {
+        let usage = if recovered {
             let used = fmt_number(s.usage.used);
             let limit = fmt_number(s.usage.limit);
             format!(
-                "#{} {email}：总额度 {limit}，已用 {used}（{:.1}%），剩余可用 {}",
-                s.id,
+                "总额度 {limit}，已用 {used}（{:.1}%），剩余可用 {}",
                 s.usage.percentage,
                 fmt_number(s.usage.limit - s.usage.used)
             )
         } else {
-            format!("#{} {email}：{}", s.id, s.usage.formatted())
+            s.usage.formatted()
         };
-        if let Some(reset) = s
-            .next_reset_at
-            .and_then(|ts| chrono::DateTime::from_timestamp(ts as i64, 0))
-        {
-            line.push_str(&format!(
-                "，{} 重置",
-                reset.with_timezone(&chrono::Local).format("%m-%d %H:%M")
-            ));
-        }
-        lines.push(line);
+        lines.push(account_line(
+            s.id,
+            s.email.as_deref(),
+            &usage,
+            s.created_at.as_deref(),
+        ));
     }
     if samples.len() > MAX_ACCOUNTS_PER_MESSAGE {
         lines.push(format!(
@@ -430,6 +423,20 @@ pub fn usage_notification(
         },
         lines,
     )
+}
+
+fn account_line(id: u64, email: Option<&str>, usage: &str, created_at: Option<&str>) -> String {
+    let email = email.unwrap_or("未知邮箱");
+    let beijing = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    let created_at = created_at
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| {
+            dt.with_timezone(&beijing)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "未知".into());
+    format!("#{id} {email}：{usage}，创建时间：{created_at}")
 }
 
 /// 去掉多余小数：90.0 → "90"，12.5 → "12.5"
@@ -449,6 +456,7 @@ fn fmt_number(v: f64) -> String {
 pub struct NoClaudeSample {
     pub id: u64,
     pub email: Option<String>,
+    pub created_at: Option<String>,
     pub usage: Option<UsageSummary>,
 }
 
@@ -465,13 +473,14 @@ pub fn no_claude_notification(samples: &[NoClaudeSample], available: usize) -> N
         ),
     ];
     for s in samples.iter().take(MAX_ACCOUNTS_PER_MESSAGE) {
-        let email = s.email.as_deref().unwrap_or("未知邮箱");
         let usage = s
             .usage
             .filter(|u| u.limit > 0.0)
             .map(UsageSummary::formatted)
             .unwrap_or_else(|| "用量暂不可用".into());
-        lines.push(format!("#{} {email}：{usage}。", s.id));
+        let mut line = account_line(s.id, s.email.as_deref(), &usage, s.created_at.as_deref());
+        line.push('。');
+        lines.push(line);
     }
     if samples.len() > MAX_ACCOUNTS_PER_MESSAGE {
         lines.push(format!(
@@ -787,12 +796,12 @@ mod tests {
         UsageSample {
             id,
             email: Some(format!("u{}@example.com", id)),
+            created_at: None,
             usage: UsageSummary {
                 used: pct,
                 limit: 100.0,
                 percentage: pct,
             },
-            next_reset_at: None,
         }
     }
 
@@ -894,19 +903,20 @@ mod tests {
             None,
         );
 
-        let usage = usage_notification(&[sample(1, 95.0)], 90.0, false);
+        let mut account = sample(1, 95.0);
+        account.created_at = Some("2026-12-23T06:35:42Z".into());
+        let usage = usage_notification(&[account], 90.0, false);
         let (_, usage_body) = build_request(&c, &usage, 1);
-        assert!(
-            usage_body["content"]["text"]
-                .as_str()
-                .unwrap()
-                .contains("监控名称：值班群")
+        assert_eq!(
+            usage_body["content"]["text"],
+            "kiro.rs 账号用量告警\n监控名称：值班群\n以下 1 个账号用量已达到 90%：\n#1 u1@example.com：95 / 100（95.0%），创建时间：2026-12-23 14:35"
         );
 
         let no_claude = no_claude_notification(
             &[NoClaudeSample {
                 id: 35,
                 email: Some("u35@example.com".into()),
+                created_at: Some("2026-12-23T14:35:42+08:00".into()),
                 usage: Some(UsageSummary {
                     used: 908.88,
                     limit: 1000.0,
@@ -918,7 +928,7 @@ mod tests {
         let (_, no_claude_body) = build_request(&c, &no_claude, 1);
         assert_eq!(
             no_claude_body["content"]["text"],
-            "kiro.rs 账号无 Claude 模型\n监控名称：值班群\n当前 Claude 可用账号：2 个。\n以下 1 个账号已自动移到 no_claude 分组：\n#35 u35@example.com：908.88 / 1000（90.9%）。"
+            "kiro.rs 账号无 Claude 模型\n监控名称：值班群\n当前 Claude 可用账号：2 个。\n以下 1 个账号已自动移到 no_claude 分组：\n#35 u35@example.com：908.88 / 1000（90.9%），创建时间：2026-12-23 14:35。"
         );
 
         let alert = idle_notification(
@@ -966,11 +976,18 @@ mod tests {
     #[test]
     fn usage_recovery_shows_current_balance_per_account() {
         let mut partial = sample(1, 12.5);
+        partial.created_at = Some("2026-12-23T06:35:42Z".into());
         partial.usage.limit = 250.0;
         partial.usage.used = 31.25;
         let note = usage_notification(&[partial, sample(2, 0.0)], 80.0, true);
-        assert_eq!(note.lines[1], "#1 u1@example.com：总额度 250，已用 31.25（12.5%），剩余可用 218.75");
-        assert_eq!(note.lines[2], "#2 u2@example.com：总额度 100，已用 0（0.0%），剩余可用 100");
+        assert_eq!(
+            note.lines[1],
+            "#1 u1@example.com：总额度 250，已用 31.25（12.5%），剩余可用 218.75，创建时间：2026-12-23 14:35"
+        );
+        assert_eq!(
+            note.lines[2],
+            "#2 u2@example.com：总额度 100，已用 0（0.0%），剩余可用 100，创建时间：未知"
+        );
     }
 
     #[test]
@@ -1244,9 +1261,12 @@ mod tests {
             .map(|id| NoClaudeSample {
                 id,
                 email: None,
+                created_at: None,
                 usage: None,
             })
             .collect();
+        samples[0].created_at = Some("2026-12-22T20:35:42Z".into());
+        samples[1].created_at = Some("invalid".into());
         samples[1].usage = Some(UsageSummary {
             used: 0.0,
             limit: 0.0,
@@ -1256,9 +1276,15 @@ mod tests {
         let n = no_claude_notification(&samples, 0);
         assert_eq!(n.lines[0], "当前 Claude 可用账号：0 个。");
         assert!(n.lines[1].contains("25 个账号"));
-        assert_eq!(n.lines[2], "#1 未知邮箱：用量暂不可用。");
-        assert_eq!(n.lines[3], "#2 未知邮箱：用量暂不可用。");
-        assert_eq!(n.lines[4], "#3 未知邮箱：101.26 / 100（101.3%）。");
+        assert_eq!(
+            n.lines[2],
+            "#1 未知邮箱：用量暂不可用，创建时间：2026-12-23 04:35。"
+        );
+        assert_eq!(n.lines[3], "#2 未知邮箱：用量暂不可用，创建时间：未知。");
+        assert_eq!(
+            n.lines[4],
+            "#3 未知邮箱：101.26 / 100（101.3%），创建时间：未知。"
+        );
         assert_eq!(n.lines.len(), 2 + MAX_ACCOUNTS_PER_MESSAGE + 1);
         assert!(n.lines.last().unwrap().contains("其余 5 个"));
 

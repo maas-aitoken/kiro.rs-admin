@@ -8,6 +8,7 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### 监控通知
 
+- 无 Claude 模型告警、账号用量告警及用量恢复通知按账号显示创建时间（北京时间）。用量告警及恢复通知不再显示额度重置时间。
 - 无 Claude 模型告警改为显示剩余可用账号数，以及移入 `no_claude` 分组的各账号用量和总额度，如 `908.88 / 1000（90.9%）`。无法获取有效额度时仍会通知。
 - 每个群机器人可通过 `alertTypes` 选择接收用量、无 Claude 模型、无请求告警。用量告警和恢复通知可以单独发送到另一个飞书 webhook。旧配置默认接收全部类型。
 
@@ -98,8 +99,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### ✨ 新功能 — 月度额度重置后自动恢复 QuotaExceeded 凭据（默认关闭）
 
-- 参考 ZyphrZero/kiro.rs PR #107。新增 `quotaResetRecoveryEnabled` 配置（默认 `false`，不改变现有行为）；开启后，后台余额刷新任务会复查因额度用尽而禁用的凭据，省去每个计费周期初逐个手动启用。
-- 按凭据自己缓存的 `nextResetAt` 到期才复查，没有缓存重置时间的凭据直接复查一次；确认 `remaining > 0` 才恢复，超额开关不作为依据。
+- 参考 ZyphrZero/kiro.rs PR #107。新增 `quotaResetRecoveryEnabled` 配置（默认 `false`）。开启后，后台在北京时间每月 1 日 08:00 开始复查因额度用尽而禁用的凭据，独立于普通余额刷新。
+- 复查时间不受上游 `nextResetAt` 影响。查询失败的凭据每 5 分钟重试，确认 `remaining > 0` 才恢复，超额开关不作为依据。
 - `recover_quota_exceeded` 只做 `QuotaExceeded` → 可用的转换，手动禁用、Token 失效、配置无效等其它原因禁用的凭据一律不动；恢复时清零失败计数和冷却。
 - `QuotaExceeded` 禁用原因随凭据文件落盘（`disabledReason` 字段），余额缓存加载时不再丢弃过期条目，服务重启后仍能在重置时间到达时恢复。
 - Admin API：`GET` / `PUT /api/admin/config/quota-reset-recovery`，运行时修改持久化到 `config.json`，写盘失败回滚内存状态。Admin UI：设置菜单 →「月度额度恢复」开关。
